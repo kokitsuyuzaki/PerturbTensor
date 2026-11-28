@@ -1,2 +1,226 @@
 # PerturbTensor
-Coupled low-rank tensor regression for higher-order genetic interaction analysis in Perturb-seq
+
+[![CI](https://github.com/kokitsuyuzaki/PerturbTensor/actions/workflows/ci.yml/badge.svg)](https://github.com/kokitsuyuzaki/PerturbTensor/actions/workflows/ci.yml)
+
+Coupled low-rank tensor regression for higher-order genetic interaction analysis in Perturb-seq.
+
+PerturbTensor fits one regression model to **single and combinatorial perturbation data
+together**. Main effects and non-additive interactions are factorised with **gene factors
+shared across interaction orders**, so gene programs learned from abundant single-perturbation
+cells constrain the interaction terms, and the effect of combinations that were never measured
+can be predicted. Coefficient tensors are never materialised.
+
+> **Status:** early proof of concept (Gaussian loss). The API may change.
+
+## Model
+
+Let $N$ be the number of cells (or samples), $G$ genes, $P$ candidate perturbations and $R$
+the latent rank. The inputs are a binary multi-hot design $X \in \{0,1\}^{N \times P}$
+(all-zero rows are unperturbed controls) and an expression matrix $Y \in \mathbb{R}^{N \times G}$.
+
+$$
+\hat y_{ng} = \mu_g + \sum_i X_{ni} A_{gi}
+            + \sum_{i<j} X_{ni} X_{nj}\, T^{(2)}_{gij}
+            + \sum_{i<j<l} X_{ni} X_{nj} X_{nl}\, T^{(3)}_{gijl} + \cdots
+$$
+
+$$
+A_{gi} = \sum_{r=1}^{R} U_{gr} V_{ir}, \qquad
+T^{(k)}_{g i_1 \cdots i_k} = \sum_{r=1}^{R} U_{gr} \prod_{q=1}^{k} W^{(k)}_{i_q r}
+$$
+
+| Symbol | Shape | Meaning |
+| --- | --- | --- |
+| $\mu$ | $G$ | baseline (control) expression |
+| $U$ | $G \times R$ | gene factors (expression programs), **shared by all orders** |
+| $V$ | $P \times R$ | perturbation factors of the main effects |
+| $W^{(k)}$ | $P \times R$ | perturbation factors of the order-$k$ interaction |
+
+* Main effects ($A$) and non-additive interactions ($T^{(k)}$, $k \ge 2$) are separate terms.
+* $T^{(k)}$ is symmetric in its perturbation indices (a partially symmetric CP tensor), so
+  the model does not depend on the order in which perturbations are listed.
+* Only distinct indices $i_1 < \dots < i_k$ enter: a perturbation does not interact with itself.
+* `shared_gene_factors=False` gives every order its own $U^{(k)}$ (for ablation studies).
+
+The model is a coupled matrix–tensor factorisation and is closely related to partially
+symmetric CP decomposition, multi-output tensor regression and higher-order factorization
+machines.
+
+### Objective
+
+$$
+\min_{\mu, U, V, W}\;
+\frac{1}{2\sum_n w_n} \sum_n w_n \lVert y_n - \hat y_n \rVert_2^2
++ \frac{\lambda_U}{2} \lVert U \rVert_F^2
++ \frac{\lambda_1}{2} \lVert V \rVert_F^2
++ \sum_{k \ge 2} \frac{\lambda_k}{2} \lVert W^{(k)} \rVert_F^2
+$$
+
+with optional sample weights $w_n$ and a separate penalty per order.
+
+### Computation without coefficient tensors
+
+With $S_n$ the perturbations of cell $n$, the order-$k$ part of the prediction is
+$\sum_r U_{gr}\, e_k\big(\{W^{(k)}_{ir} : i \in S_n\}\big)$, where $e_k$ is the elementary
+symmetric polynomial of degree $k$:
+
+* order 2 uses the factorization-machines identity
+  $e_2(z) = \tfrac12\big[(\sum_i z_i)^2 - \sum_i z_i^2\big]$;
+* higher orders use the dynamic programme $e_j \leftarrow e_j + z_i\, e_{j-1}$
+  (subtraction-free and stable); Newton's identities are available as an alternative.
+
+The design is stored as an $N \times L$ index array ($L$ = largest number of perturbations in
+one cell). One pass costs $O(N L R k + N R G)$ time; memory is $O((G + kP)R)$ for the
+parameters, never $O(G P^k)$.
+
+## Installation
+
+```bash
+git clone https://github.com/kokitsuyuzaki/PerturbTensor.git
+cd PerturbTensor
+pip install -e .                # core: numpy, scipy, torch
+pip install -e ".[anndata]"     # + AnnData helpers
+pip install -e ".[dev]"         # + tests, docs, linting
+```
+
+Python ≥ 3.10 and PyTorch ≥ 2.0. Install a CUDA build of PyTorch first if you want GPU support.
+The package is not on PyPI yet.
+
+## Quick start
+
+```python
+from perturbtensor import PerturbTensor
+
+model = PerturbTensor(
+    rank=10,
+    max_order=2,
+    shared_gene_factors=True,
+    device="cpu",          # "cuda" or "auto"
+    random_state=42,
+)
+model.fit(X_train, Y_train)     # X: (N, P) binary multi-hot, Y: (N, G) expression
+Y_pred = model.predict(X_test)  # works for combinations absent from the training data
+```
+
+`X` may be a NumPy array, a SciPy sparse matrix or a torch tensor. Controls, single, double
+and higher-order perturbed cells are simply stacked in the same matrices.
+
+### Inspecting the model
+
+```python
+model.main_effects()                      # (G, P) main-effect coefficients A = U V^T
+model.main_effects(["KLF1", "GATA1"])     # subset, by name or index
+model.interaction_effect(("KLF1", "GATA1"))        # (G,)  pure pairwise coefficient T2[:, i, j]
+model.interaction_effect([(0, 1), (0, 2), (1, 2)]) # (3, G) several combinations
+model.interaction_effect((0, 1, 2))                # (G,)  pure three-way coefficient (max_order >= 3)
+model.nonadditive_effect((0, 1, 2))       # (G,) all order>=2 terms of a triple combined
+model.predict_components(X)               # {"intercept": (G,), 1: (N, G), 2: (N, G), ...}
+model.get_factors()                       # {"intercept", "gene": {k: U}, "perturbation": {k: W_k}}
+model.history_                            # epoch, loss, data_loss, penalty, time
+model.save("model.pt"); model = PerturbTensor.load("model.pt")
+```
+
+Names can be used once `perturbation_names=` was passed to `fit`. Dense coefficient tensors are
+never returned by default; `model.coefficient_tensor(order)` builds one explicitly for small
+problems and refuses above a size limit.
+
+### Pseudo-bulk fitting
+
+For the Gaussian loss, cells that received the same perturbations can be replaced by their
+mean profile weighted by the cell count. The objective changes only by a constant, the
+solution is identical and fitting is far cheaper:
+
+```python
+from perturbtensor import pseudobulk
+
+X_pb, Y_pb, counts = pseudobulk(X, Y)
+model.fit(X_pb, Y_pb, sample_weight=counts)
+```
+
+### AnnData
+
+```python
+from perturbtensor import from_anndata
+
+# adata.obs["perturbation"] holds labels such as "ctrl", "KLF1" or "KLF1+GATA1"
+X, Y, perts, genes = from_anndata(adata, perturbation_key="perturbation",
+                                  delimiter="+", control_labels=("ctrl",))
+model = PerturbTensor(rank=20).fit(X, Y, perturbation_names=perts, gene_names=genes)
+```
+
+See [`examples/quickstart.py`](examples/quickstart.py),
+[`examples/anndata_example.py`](examples/anndata_example.py) and the
+[tutorial](docs/tutorial.md).
+
+## Main options
+
+| Parameter | Default | Description |
+| --- | --- | --- |
+| `rank` | `10` | latent rank $R$ (a list gives one rank per order when gene factors are not shared) |
+| `max_order` | `2` | highest interaction order (`1` = additive low-rank model) |
+| `shared_gene_factors` | `True` | share $U$ across orders, or learn one $U^{(k)}$ per order |
+| `l2`, `l2_gene`, `l2_orders` | `1e-3` | L2 penalties; `l2_orders={2: 0.1, 3: 1.0}` sets them per order |
+| `optimizer` | `"auto"` | `"lbfgs"` (full batch), `"adam"` (supports `batch_size`), `"auto"` picks by `batch_size` |
+| `init` | `"svd"` | SVD of the single-perturbation coefficient matrix, or `"random"` |
+| `n_init` | `1` | restarts; the run with the lowest objective is kept |
+| `tol`, `patience`, `max_epochs` | `1e-6`, `10`, `1000` | convergence control |
+| `device`, `dtype`, `random_state` | `"cpu"`, `"float32"`, `None` | compute device, precision, seed |
+
+Full details are in the [API reference](docs/api.md) and the docstrings.
+
+### Initialisation
+
+`init="svd"` estimates $\mu$ and $A$ by least squares from control and single-perturbation
+cells and sets $U = U_A S^{1/2}$, $V = V_A S^{1/2}$ from the truncated SVD of $A$.
+Interaction factors are never initialised at zero (zero is a stationary point for every order
+≥ 2). If cells with exactly two perturbations are present, the sign of each gene program and a
+spectral estimate of $W^{(2)}$ are derived from the pair residuals; see *Limitations* for why
+the sign matters.
+
+## Limitations
+
+* **Single perturbations cannot identify interactions.** Order-$k$ terms are informed only by
+  cells with at least $k$ perturbations. If the data contain none, the penalty shrinks
+  $W^{(k)}$ to zero (a warning is raised) and predictions are additive.
+* **A perturbation needs to occur in some observed combination.** $W^{(k)}_{i\cdot}$ is learned
+  from order-$k$ combinations containing $i$. For a perturbation seen only alone, interactions
+  shrink to zero and unseen combinations are predicted additively.
+* **Non-convex objective.** Fits can end in local minima, most often when `rank` equals the
+  true rank exactly. A slightly larger `rank` with L2 regularisation and/or `n_init > 1` help.
+  Too large a rank, however, weakens the identifiability of *unobserved* combinations when few
+  combinations were measured. `init="svd"` is markedly more reliable than `init="random"`.
+* **Sign constraint of even orders.** $\prod_q W_{i_q r}$ is unchanged by $W_{\cdot r} \to
+  -W_{\cdot r}$ when $k$ is even, so within one component the pairwise interaction pattern on a
+  gene program is fixed to $w w^\top$ and its sign is carried by $U_{\cdot r}$. A general
+  symmetric interaction matrix on one program needs several components. The sign-aware
+  initialisation handles order 2 only.
+* **Factors are not unique.** Components can be permuted, rescaled and sign-flipped. Compare
+  models through predictions or reconstructed coefficients (`main_effects`,
+  `interaction_effect`), not raw factors.
+* **Gaussian loss only.** Use normalised, log-transformed expression. The loss is pluggable
+  (`perturbtensor.losses`) so that count likelihoods such as the negative binomial can be added.
+* **Binary design.** No dosage, guide-level efficiency, or repeated perturbations; no cell-level
+  covariates (batch, cell cycle) yet.
+* **Dense expression.** $Y$ is densified in memory; restrict to highly variable genes or use
+  pseudo-bulk profiles for large data sets.
+
+## Development
+
+```bash
+conda create -n perturbtensor-dev python=3.11 && conda activate perturbtensor-dev
+pip install -e ".[dev]"
+pytest                          # GPU tests are skipped when CUDA is unavailable
+ruff check src tests examples
+mkdocs serve                    # documentation
+```
+
+The test-suite validates the factorised implementation against a naive reference that builds
+the coefficient tensors explicitly (`perturbtensor.reference`): predictions and gradients agree
+to numerical precision for orders 1–4.
+
+Large data sets and benchmarks live in the separate repository
+[PerturbTensor-experiments](https://github.com/kokitsuyuzaki/PerturbTensor-experiments).
+
+## License
+
+MIT

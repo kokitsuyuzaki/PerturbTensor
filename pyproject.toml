@@ -44,7 +44,7 @@ path = "src/perturbtensor/_version.py"
 packages = ["src/perturbtensor"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "README.md", "LICENSE", "pyproject.toml"]
+include = ["src", "tests", "docs", "examples", "mkdocs.yml", "README.md", "LICENSE", "pyproject.toml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
