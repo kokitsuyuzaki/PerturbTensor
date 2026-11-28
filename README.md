@@ -20,8 +20,8 @@ the latent rank. The inputs are a binary multi-hot design $`X \in \{0,1\}^{N \ti
 
 ```math
 \hat y_{ng} = \mu_g + \sum_i X_{ni} A_{gi}
-            + \sum_{i<j} X_{ni} X_{nj}\, T^{(2)}_{gij}
-            + \sum_{i<j<l} X_{ni} X_{nj} X_{nl}\, T^{(3)}_{gijl} + \cdots
+            + \sum_{i \lt j} X_{ni} X_{nj}\, T^{(2)}_{gij}
+            + \sum_{i \lt j \lt l} X_{ni} X_{nj} X_{nl}\, T^{(3)}_{gijl} + \cdots
 ```
 
 ```math
@@ -40,7 +40,7 @@ T^{(k)}_{g i_1 \cdots i_k} = \sum_{r=1}^{R} \lambda^{(k)}_r U_{gr} \prod_{q=1}^{
 * Main effects ($`A`$) and non-additive interactions ($`T^{(k)}`$, $`k \ge 2`$) are separate terms.
 * $`T^{(k)}`$ is symmetric in its perturbation indices (a partially symmetric CP tensor), so
   the model does not depend on the order in which perturbations are listed.
-* Only distinct indices $`i_1 < \dots < i_k`$ enter: a perturbation does not interact with itself.
+* Only distinct indices $`i_1 \lt \dots \lt i_k`$ enter: a perturbation does not interact with itself.
 * For even $`k`$ the product $`\prod_q W^{(k)}_{i_q r}`$ cannot change sign, so the signed weight
   $`\lambda^{(k)}_r`$ lets an interaction component have either sign relative to the gene
   program it shares with the main effects (`signed_weights=False` fixes all weights at 1).
