@@ -27,8 +27,18 @@ def combos_upto3():
     return [c for k in range(4) for c in all_combos(P, k)]
 
 
-def make_factors(max_order=3, shared=True, seed=0, as_torch=True, requires_grad=False):
+def make_factors(max_order=3, shared=True, seed=0, as_torch=True, requires_grad=False,
+                 weights=True):
+    """Random factors.  With ``weights`` every interaction order gets generic
+    (non-unit, mixed-sign) component weights ``lambda_k``; the module only
+    holds those of even orders, see ``module_from_factors``."""
     f = simulate_factors(G, P, R, max_order=max_order, shared_gene_factors=shared, seed=seed)
+    if weights:
+        rng = np.random.default_rng(1000 + seed)
+        f["weight"] = {
+            k: rng.choice([-1.0, 1.0], size=R) * rng.uniform(0.5, 1.5, size=R)
+            for k in range(2, max_order + 1, 2)
+        }
     if not as_torch:
         return f
 
@@ -39,12 +49,15 @@ def make_factors(max_order=3, shared=True, seed=0, as_torch=True, requires_grad=
     shared_leaf = leaf(f["gene"][1])
     for k in f["gene"]:
         gene[k] = shared_leaf if shared else leaf(f["gene"][k])
-    return {
+    out = {
         "intercept": leaf(f["intercept"]),
         "gene": gene,
         "perturbation": {k: leaf(v) for k, v in f["perturbation"].items()},
         "shared_gene_factors": shared,
     }
+    if weights:
+        out["weight"] = {k: leaf(v) for k, v in f["weight"].items()}
+    return out
 
 
 def module_from_factors(factors, esp_method="auto"):
@@ -58,6 +71,7 @@ def module_from_factors(factors, esp_method="auto"):
         n_perturbations=factors["perturbation"][1].shape[0],
         ranks={k: factors["perturbation"][k].shape[1] for k in orders},
         shared_gene_factors=shared,
+        signed_weights="weight" in factors,
         esp_method=esp_method,
         dtype=torch.float64,
     )
@@ -66,4 +80,6 @@ def module_from_factors(factors, esp_method="auto"):
         for k in orders:
             module.pert_factor(k).copy_(factors["perturbation"][k])
             module.gene_factor(k).copy_(factors["gene"][k])
+            if k in factors.get("weight", {}):
+                module.order_weight(k).copy_(factors["weight"][k])
     return module

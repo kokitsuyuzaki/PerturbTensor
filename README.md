@@ -26,7 +26,7 @@ $$
 
 $$
 A_{gi} = \sum_{r=1}^{R} U_{gr} V_{ir}, \qquad
-T^{(k)}_{g i_1 \cdots i_k} = \sum_{r=1}^{R} U_{gr} \prod_{q=1}^{k} W^{(k)}_{i_q r}
+T^{(k)}_{g i_1 \cdots i_k} = \sum_{r=1}^{R} \lambda^{(k)}_r U_{gr} \prod_{q=1}^{k} W^{(k)}_{i_q r}
 $$
 
 | Symbol | Shape | Meaning |
@@ -35,11 +35,15 @@ $$
 | $U$ | $G \times R$ | gene factors (expression programs), **shared by all orders** |
 | $V$ | $P \times R$ | perturbation factors of the main effects |
 | $W^{(k)}$ | $P \times R$ | perturbation factors of the order-$k$ interaction |
+| $\lambda^{(k)}$ | $R$ | signed component weights; learned for even $k$, fixed at 1 for odd $k$ |
 
 * Main effects ($A$) and non-additive interactions ($T^{(k)}$, $k \ge 2$) are separate terms.
 * $T^{(k)}$ is symmetric in its perturbation indices (a partially symmetric CP tensor), so
   the model does not depend on the order in which perturbations are listed.
 * Only distinct indices $i_1 < \dots < i_k$ enter: a perturbation does not interact with itself.
+* For even $k$ the product $\prod_q W^{(k)}_{i_q r}$ cannot change sign, so the signed weight
+  $\lambda^{(k)}_r$ lets an interaction component have either sign relative to the gene
+  program it shares with the main effects (`signed_weights=False` fixes all weights at 1).
 * `shared_gene_factors=False` gives every order its own $U^{(k)}$ (for ablation studies).
 
 The model is a coupled matrix–tensor factorisation and is closely related to partially
@@ -53,10 +57,11 @@ $$
 \frac{1}{2\sum_n w_n} \sum_n w_n \lVert y_n - \hat y_n \rVert_2^2
 + \frac{\lambda_U}{2} \lVert U \rVert_F^2
 + \frac{\lambda_1}{2} \lVert V \rVert_F^2
-+ \sum_{k \ge 2} \frac{\lambda_k}{2} \lVert W^{(k)} \rVert_F^2
++ \sum_{k \ge 2} \frac{\alpha_k}{2} \big( \lVert W^{(k)} \rVert_F^2 + \lVert \lambda^{(k)} \rVert_2^2 \big)
 $$
 
-with optional sample weights $w_n$ and a separate penalty per order.
+with optional sample weights $w_n$ and a separate penalty $\alpha_k$ per order (`l2_orders`;
+$\lambda_U$ is `l2_gene`, $\lambda_1$ the order-1 penalty).
 
 ### Computation without coefficient tensors
 
@@ -115,7 +120,7 @@ model.interaction_effect([(0, 1), (0, 2), (1, 2)]) # (3, G) several combinations
 model.interaction_effect((0, 1, 2))                # (G,)  pure three-way coefficient (max_order >= 3)
 model.nonadditive_effect((0, 1, 2))       # (G,) all order>=2 terms of a triple combined
 model.predict_components(X)               # {"intercept": (G,), 1: (N, G), 2: (N, G), ...}
-model.get_factors()                       # {"intercept", "gene": {k: U}, "perturbation": {k: W_k}}
+model.get_factors()                       # {"intercept", "gene": {k: U}, "perturbation": {k: W_k}, "weight": {k: lambda_k}}
 model.history_                            # epoch, loss, data_loss, penalty, time
 model.save("model.pt"); model = PerturbTensor.load("model.pt")
 ```
@@ -159,10 +164,11 @@ See [`examples/quickstart.py`](examples/quickstart.py),
 | `rank` | `10` | latent rank $R$ (a list gives one rank per order when gene factors are not shared) |
 | `max_order` | `2` | highest interaction order (`1` = additive low-rank model) |
 | `shared_gene_factors` | `True` | share $U$ across orders, or learn one $U^{(k)}$ per order |
+| `signed_weights` | `True` | learn signed component weights $\lambda^{(k)}$ for even orders |
 | `l2`, `l2_gene`, `l2_orders` | `1e-3` | L2 penalties; `l2_orders={2: 0.1, 3: 1.0}` sets them per order |
 | `optimizer` | `"auto"` | `"lbfgs"` (full batch), `"adam"` (supports `batch_size`), `"auto"` picks by `batch_size` |
 | `init` | `"svd"` | SVD of the single-perturbation coefficient matrix, or `"random"` |
-| `n_init` | `1` | restarts; the run with the lowest objective is kept |
+| `n_init` | `5` | restarts from different initial values; the run with the lowest objective is kept |
 | `tol`, `patience`, `max_epochs` | `1e-6`, `10`, `1000` | convergence control |
 | `device`, `dtype`, `random_state` | `"cpu"`, `"float32"`, `None` | compute device, precision, seed |
 
@@ -173,9 +179,10 @@ Full details are in the [API reference](docs/api.md) and the docstrings.
 `init="svd"` estimates $\mu$ and $A$ by least squares from control and single-perturbation
 cells and sets $U = U_A S^{1/2}$, $V = V_A S^{1/2}$ from the truncated SVD of $A$.
 Interaction factors are never initialised at zero (zero is a stationary point for every order
-≥ 2). If cells with exactly two perturbations are present, the sign of each gene program and a
-spectral estimate of $W^{(2)}$ are derived from the pair residuals; see *Limitations* for why
-the sign matters.
+≥ 2). If cells with exactly two perturbations are present, the sign $\lambda^{(2)}_r = \pm 1$ of
+each pairwise component and a spectral estimate of $W^{(2)}$ are derived from the pair
+residuals. Restarts (`n_init`) rotate the SVD basis by a random orthogonal matrix and redraw
+the random parts.
 
 ## Limitations
 
@@ -185,15 +192,17 @@ the sign matters.
 * **A perturbation needs to occur in some observed combination.** $W^{(k)}_{i\cdot}$ is learned
   from order-$k$ combinations containing $i$. For a perturbation seen only alone, interactions
   shrink to zero and unseen combinations are predicted additively.
-* **Non-convex objective.** Fits can end in local minima, most often when `rank` equals the
-  true rank exactly. A slightly larger `rank` with L2 regularisation and/or `n_init > 1` help.
-  Too large a rank, however, weakens the identifiability of *unobserved* combinations when few
-  combinations were measured. `init="svd"` is markedly more reliable than `init="random"`.
-* **Sign constraint of even orders.** $\prod_q W_{i_q r}$ is unchanged by $W_{\cdot r} \to
-  -W_{\cdot r}$ when $k$ is even, so within one component the pairwise interaction pattern on a
-  gene program is fixed to $w w^\top$ and its sign is carried by $U_{\cdot r}$. A general
-  symmetric interaction matrix on one program needs several components. The sign-aware
-  initialisation handles order 2 only.
+* **Non-convex objective.** Single fits can end in local minima, most often when `rank` equals
+  the true rank exactly; this is why `n_init` defaults to 5. In simulations with pairwise
+  interactions at exact rank, about 7% of single starts and none of 480 five-start fits ended
+  in a poor solution. Third-order models are much harder: at exact rank most single starts
+  fail, and a larger `rank` plus restarts is needed. Too large a rank, however, weakens the
+  identifiability of *unobserved* combinations when few combinations were measured.
+  `init="svd"` is markedly more reliable than `init="random"`. Check `restart_objectives_`.
+* **One component, one rank-one pattern.** Within one component the pairwise interaction
+  pattern on a gene program is $\lambda_r w_r w_r^\top$: rank one, of either sign. A general
+  symmetric interaction matrix on one program needs several components. The data-driven sign
+  initialisation exists for order 2 only; for order 4 and above, restarts draw random signs.
 * **Factors are not unique.** Components can be permuted, rescaled and sign-flipped. Compare
   models through predictions or reconstructed coefficients (`main_effects`,
   `interaction_effect`), not raw factors.

@@ -51,10 +51,13 @@ def simulate_factors(
     shared_gene_factors: bool = True,
     interaction_scale: float = 1.0,
     seed: int | None = 0,
+    signed_weights: bool = False,
 ) -> dict:
     """Draw ground-truth factors from standard normal distributions.
 
     ``interaction_scale`` multiplies the interaction factors ``W_k`` (k >= 2).
+    With ``signed_weights`` every even-order interaction component gets a
+    random sign ``lambda_k[r] = +-1`` (returned under ``"weight"``).
     """
     rng = np.random.default_rng(seed)
     u = rng.standard_normal((n_genes, rank))
@@ -63,12 +66,17 @@ def simulate_factors(
         gene[k] = u if (shared_gene_factors or k == 1) else rng.standard_normal((n_genes, rank))
         scale = 1.0 if k == 1 else interaction_scale
         pert[k] = scale * rng.standard_normal((n_perturbations, rank))
-    return {
+    out = {
         "intercept": rng.standard_normal(n_genes),
         "gene": gene,
         "perturbation": pert,
         "shared_gene_factors": bool(shared_gene_factors),
     }
+    if signed_weights:
+        out["weight"] = {
+            k: rng.choice([-1.0, 1.0], size=rank) for k in range(2, max_order + 1, 2)
+        }
+    return out
 
 
 def evaluate_factors(combos: Sequence[Sequence[int]], factors: dict) -> np.ndarray:
@@ -78,6 +86,9 @@ def evaluate_factors(combos: Sequence[Sequence[int]], factors: dict) -> np.ndarr
     for row, combo in enumerate(combos):
         for order, w in factors["perturbation"].items():
             u = factors["gene"][order]
+            lam = (factors.get("weight") or {}).get(order)
+            if lam is not None:
+                u = u * np.asarray(lam)
             for sub in itertools.combinations(sorted(combo), order):
                 out[row] += u @ np.prod(w[list(sub)], axis=0)
     assert out.shape == (len(combos), g)
@@ -97,6 +108,7 @@ def simulate_data(
     interaction_scale: float = 1.0,
     factors: dict | None = None,
     seed: int | None = 0,
+    signed_weights: bool = False,
 ) -> SimulatedData:
     """Simulate cells from the PerturbTensor model.
 
@@ -109,12 +121,13 @@ def simulate_data(
     n_cells_per_combo : replicate cells per combination.
     noise : standard deviation of the Gaussian observation noise.
     factors : use these ground-truth factors instead of drawing new ones.
+    signed_weights : give each interaction component a random sign.
     """
     rng = np.random.default_rng(seed)
     if factors is None:
         factors = simulate_factors(
             n_genes, n_perturbations, rank, max_order, shared_gene_factors,
-            interaction_scale, seed=rng.integers(2**31),
+            interaction_scale, seed=rng.integers(2**31), signed_weights=signed_weights,
         )
     if combos is None:
         combos = [c for k in orders for c in all_combos(n_perturbations, k)]

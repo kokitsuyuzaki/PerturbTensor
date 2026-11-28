@@ -53,15 +53,16 @@ model = PerturbTensor(rank=3, max_order=2, n_init=5, random_state=0)
 model.fit(X_pb, Y_pb, sample_weight=counts)
 
 model.n_epochs_, model.converged_, model.optimizer_   # (18, True, 'lbfgs')
-model.restart_objectives_      # [0.1983, 0.1983, 0.1983, 1.1723, 0.1983]
-model.history_["loss"][0], model.history_["loss"][-1]  # (6.1199, 0.1983)
+model.restart_objectives_      # [0.196, 0.196, 0.196, 1.1218, 0.196]
+model.history_["loss"][0], model.history_["loss"][-1]  # (5.7482, 0.196)
 ```
 
 `model.fit(X, Y)` on the individual cells gives the same solution. Use
 `optimizer="adam", batch_size=...` when the data do not fit in memory.
 
-One of the five restarts ended in a clearly worse local minimum (1.17 instead of 0.198).
-This is typical when `rank` equals the true rank; see the
+One of the five restarts ended in a clearly worse local minimum (1.12 instead of 0.196).
+This happens when `rank` equals the true rank, which is why several restarts are the default
+(`n_init=5`); see the
 [limitations](https://github.com/kokitsuyuzaki/PerturbTensor#limitations).
 
 ## 3. Predict combinations that were never measured
@@ -93,6 +94,7 @@ model.nonadditive_effect((i, j))              # all order >= 2 terms of that com
 factors = model.get_factors()
 factors["gene"][1].shape                      # (50, 3)  U, shared by all orders
 {k: v.shape for k, v in factors["perturbation"].items()}   # {1: (12, 3), 2: (12, 3)}
+factors["weight"][2].shape                    # (3,)  signed weights of the pairwise components
 ```
 
 Pass `perturbation_names=` / `gene_names=` to `fit` to address perturbations by name.
@@ -112,7 +114,7 @@ for shared in (True, False):
 ```
 
 In the tutorial script (noise raised to 1.0) the held-out R² was 0.999 / 0.997
-(shared / independent) with 20 cells per condition and 0.983 / 0.971 with 2 cells. This is a
+(shared / independent) with 20 cells per condition and 0.984 / 0.971 with 2 cells. This is a
 single simulated data set, generated with shared factors; it illustrates the workflow and is
 not a benchmark.
 
@@ -127,7 +129,7 @@ m3.fit(X3, Y3, sample_weight=n3)
 
 m3.predict_components(combos_to_design([(0, 1, 2)], 8))   # keys: "intercept", 1, 2, 3
 m3.interaction_effect((0, 1, 2))                          # pure three-way coefficient
-m3.score(sim3.X, sim3.Y_mean)                             # 0.9993
+m3.score(sim3.X, sim3.Y_mean)                             # 0.9996
 ```
 
 `l2_orders` sets the penalty of each order separately; higher orders are usually supported by

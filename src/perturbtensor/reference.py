@@ -9,7 +9,11 @@ must not be used on real data.
 Factors are passed in the layout returned by
 :meth:`perturbtensor.PerturbTensor.get_factors`::
 
-    {"intercept": (G,), "gene": {k: (G, R_k)}, "perturbation": {k: (P, R_k)}}
+    {"intercept": (G,), "gene": {k: (G, R_k)}, "perturbation": {k: (P, R_k)},
+     "weight": {k: (R_k,)}}
+
+``"weight"`` (the signed component weights ``lambda_k``) is optional; missing
+orders use a weight of one.
 """
 
 from __future__ import annotations
@@ -34,10 +38,12 @@ def coefficient_tensor(
     pert_factor: torch.Tensor,
     order: int,
     zero_repeated: bool = True,
+    weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dense order-``order`` coefficient tensor of shape ``(G, P, ..., P)``.
 
-    ``T[g, i1, ..., ik] = sum_r U[g, r] * W[i1, r] * ... * W[ik, r]``
+    ``T[g, i1, ..., ik] = sum_r lambda[r] * U[g, r] * W[i1, r] * ... * W[ik, r]``
+    (``lambda = 1`` when ``weight`` is omitted).
 
     The tensor is symmetric in its perturbation indices.  With
     ``zero_repeated`` (default) entries with a repeated perturbation index are
@@ -48,6 +54,8 @@ def coefficient_tensor(
         raise ValueError(f"unsupported order {order}")
     letters = _LETTERS[:order]
     spec = "gr," + ",".join(f"{c}r" for c in letters) + "->g" + letters
+    if weight is not None:
+        gene_factor = gene_factor * weight
     tensor = torch.einsum(spec, gene_factor, *([pert_factor] * order))
     if zero_repeated and order > 1:
         tensor = tensor * _distinct_mask(pert_factor.shape[0], order, tensor.device)
@@ -86,13 +94,19 @@ def naive_components(X: torch.Tensor, factors: dict) -> dict[int, torch.Tensor]:
     for order in sorted(factors["perturbation"]):
         u = factors["gene"][order]
         w = factors["perturbation"][order]
-        tensor = coefficient_tensor(u, w, order, zero_repeated=False)
+        tensor = coefficient_tensor(
+            u, w, order, zero_repeated=False, weight=_weight(factors, order)
+        )
         if order > 1:
             tensor = tensor * _increasing_mask(p, order, tensor.device)
         letters = _LETTERS[:order]
         spec = ",".join(f"n{c}" for c in letters) + f",g{letters}->ng"
         out[order] = torch.einsum(spec, *([X.to(tensor.dtype)] * order), tensor)
     return out
+
+
+def _weight(factors: dict, order: int):
+    return (factors.get("weight") or {}).get(order)
 
 
 def naive_predict(X: torch.Tensor, factors: dict) -> torch.Tensor:
@@ -115,6 +129,9 @@ def naive_predict_loops(X, factors) -> np.ndarray:
     for order in sorted(factors["perturbation"]):
         u = np.asarray(factors["gene"][order], dtype=np.float64)
         w = np.asarray(factors["perturbation"][order], dtype=np.float64)
+        lam = _weight(factors, order)
+        if lam is not None:
+            u = u * np.asarray(lam, dtype=np.float64)
         for row in range(n):
             active = np.flatnonzero(X[row])
             for combo in itertools.combinations(active, order):

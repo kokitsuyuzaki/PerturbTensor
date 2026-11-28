@@ -75,7 +75,9 @@ def test_pseudobulk_fit_is_equivalent_to_cell_level_fit():
     """For the Gaussian loss, weighted pseudo-bulk and cell-level objectives
     differ by a constant, so the fitted models coincide."""
     d = simulate_data(n_cells_per_combo=7, noise=0.3, seed=0)
-    kwargs = dict(rank=4, l2=1e-2, dtype="float64", random_state=0, tol=1e-12, max_epochs=300)
+    kwargs = dict(
+        n_init=1, rank=4, l2=1e-2, dtype="float64", random_state=0, tol=1e-12, max_epochs=300
+    )
     cell = PerturbTensor(**kwargs).fit(d.X, d.Y)
     Xu, Ym, counts = pseudobulk(d.X, d.Y)
     bulk = PerturbTensor(**kwargs).fit(Xu, Ym, sample_weight=counts)

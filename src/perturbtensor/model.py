@@ -22,7 +22,7 @@ from .reference import coefficient_tensor as _dense_coefficient_tensor
 
 __all__ = ["PerturbTensor", "NotFittedError"]
 
-_FORMAT_VERSION = 1
+_FORMAT_VERSION = 2
 _OPTIMIZERS = ("auto", "adam", "lbfgs")
 _DTYPES = {"float32": torch.float32, "float64": torch.float64}
 _PREDICT_CHUNK = 8192
@@ -54,7 +54,7 @@ class PerturbTensor:
                       T^{(k)}_{g i_1 \dots i_k},
 
     with :math:`A = U V^\top` and
-    :math:`T^{(k)}_{g i_1 \dots i_k} = \sum_r U_{gr} \prod_q W^{(k)}_{i_q r}`.
+    :math:`T^{(k)}_{g i_1 \dots i_k} = \sum_r \lambda^{(k)}_r U_{gr} \prod_q W^{(k)}_{i_q r}`.
     The gene factors ``U`` are shared between the main effects and all
     interaction orders (or kept separate per order for ablations).  Coefficient
     tensors are never materialised.
@@ -70,6 +70,13 @@ class PerturbTensor:
     shared_gene_factors : bool
         Share ``U`` across orders (default) or learn an independent ``U_k`` for
         every order.
+    signed_weights : bool
+        Learn a signed weight ``lambda_k[r]`` for every interaction component
+        of even order (default).  There the product of perturbation factors
+        cannot change sign, so without the weights the sign of an interaction
+        component is tied to the gene program shared with the main effects,
+        which creates poor local minima.  ``False`` fixes all weights at one
+        (the model of version 0.1).
     fit_intercept : bool
         Learn the baseline expression ``mu`` (the control profile).
     loss : str
@@ -109,10 +116,10 @@ class PerturbTensor:
         of ``V`` for ``init="svd"``).
     n_init : int
         Number of restarts with different random initial values; the run with
-        the lowest objective is kept.  With ``init="svd"`` only the random
-        interaction factors differ between restarts.  Low-rank fits are
-        non-convex; restarts (or a generous ``rank``) guard against poor local
-        minima.
+        the lowest objective is kept.  With ``init="svd"`` restarts rotate
+        the SVD basis and redraw the random interaction factors.  Low-rank
+        fits are non-convex; restarts guard against poor local minima.  The
+        cost of a fit is proportional to ``n_init``.
     esp_method : {"auto", "dp", "newton"}
         Algorithm for the elementary symmetric polynomials of order >= 2.
     lbfgs_max_iter : int
@@ -159,6 +166,7 @@ class PerturbTensor:
         rank: int | Sequence[int] = 10,
         max_order: int = 2,
         shared_gene_factors: bool = True,
+        signed_weights: bool = True,
         fit_intercept: bool = True,
         loss: str = "gaussian",
         l2: float = 1e-3,
@@ -172,7 +180,7 @@ class PerturbTensor:
         patience: int = 10,
         init: str = "svd",
         init_scale: float = 0.1,
-        n_init: int = 1,
+        n_init: int = 5,
         esp_method: str = "auto",
         lbfgs_max_iter: int = 20,
         device: str = "cpu",
@@ -183,6 +191,7 @@ class PerturbTensor:
         self.rank = rank
         self.max_order = max_order
         self.shared_gene_factors = shared_gene_factors
+        self.signed_weights = signed_weights
         self.fit_intercept = fit_intercept
         self.loss = loss
         self.l2 = l2
@@ -209,6 +218,7 @@ class PerturbTensor:
         "rank",
         "max_order",
         "shared_gene_factors",
+        "signed_weights",
         "fit_intercept",
         "loss",
         "l2",
@@ -402,6 +412,7 @@ class PerturbTensor:
                 n_perturbations=p,
                 ranks=ranks,
                 shared_gene_factors=self.shared_gene_factors,
+                signed_weights=self.signed_weights,
                 fit_intercept=self.fit_intercept,
                 esp_method=self.esp_method,
                 dtype=dtype,
@@ -687,7 +698,11 @@ class PerturbTensor:
                     )
                 w = module.pert_factor(k)
                 sel = w[torch.as_tensor(combo, dtype=torch.long, device=w.device)]
-                rows.append((module.gene_factor(k) @ sel.prod(dim=0)).cpu().numpy())
+                phi = sel.prod(dim=0)
+                lam = module.order_weight(k)
+                if lam is not None:
+                    phi = phi * lam
+                rows.append((module.gene_factor(k) @ phi).cpu().numpy())
         out = np.stack(rows, axis=0)
         return out[0] if single else out
 
@@ -727,7 +742,8 @@ class PerturbTensor:
             )
         with torch.no_grad():
             tensor = _dense_coefficient_tensor(
-                module.gene_factor(order), module.pert_factor(order), order
+                module.gene_factor(order), module.pert_factor(order), order,
+                weight=module.order_weight(order),
             )
         return tensor.cpu().numpy()
 
@@ -745,6 +761,9 @@ class PerturbTensor:
             order maps to the same matrix ``U``.
         ``"perturbation"``
             ``{order: (P, R)}``; order 1 is ``V``, order ``k >= 2`` is ``W_k``.
+        ``"weight"``
+            ``{order: (R,)}`` signed component weights ``lambda_k`` (all ones
+            for odd orders and when ``signed_weights=False``).
         ``"shared_gene_factors"``
             bool.
 
@@ -761,6 +780,14 @@ class PerturbTensor:
             "intercept": self.intercept_,
             "gene": {k: to_np(module.gene_factor(k)) for k in module.orders},
             "perturbation": {k: to_np(module.pert_factor(k)) for k in module.orders},
+            "weight": {
+                k: (
+                    np.ones(module.ranks[k], dtype=self.intercept_.dtype)
+                    if module.order_weight(k) is None
+                    else to_np(module.order_weight(k))
+                )
+                for k in module.orders
+            },
             "shared_gene_factors": module.shared_gene_factors,
         }
 
@@ -808,11 +835,13 @@ class PerturbTensor:
         GPU-trained model on a CPU-only machine).
         """
         payload = torch.load(path, map_location="cpu", weights_only=True)
-        if payload.get("format_version") != _FORMAT_VERSION:
-            raise ValueError(
-                f"unsupported model file format {payload.get('format_version')!r}"
-            )
-        model = cls(**payload["params"])
+        version = payload.get("format_version")
+        if version not in (1, _FORMAT_VERSION):
+            raise ValueError(f"unsupported model file format {version!r}")
+        params = dict(payload["params"])
+        if version == 1:  # written before signed weights existed
+            params["signed_weights"] = False
+        model = cls(**params)
         if device is not None:
             model.device = device
         fitted = payload["fitted"]
@@ -823,6 +852,7 @@ class PerturbTensor:
             n_perturbations=fitted["n_perturbations"],
             ranks=payload["ranks"],
             shared_gene_factors=model.shared_gene_factors,
+            signed_weights=model.signed_weights,
             fit_intercept=model.fit_intercept,
             esp_method=model.esp_method,
             dtype=dtype,

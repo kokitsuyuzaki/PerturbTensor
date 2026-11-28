@@ -12,8 +12,26 @@ $$
 
 $$
 A = U V^\top, \qquad
-T^{(k)}_{g i_1 \cdots i_k} = \sum_{r} U_{gr} \prod_{q=1}^{k} W^{(k)}_{i_q r}.
+T^{(k)}_{g i_1 \cdots i_k} = \sum_{r} \lambda^{(k)}_r U_{gr} \prod_{q=1}^{k} W^{(k)}_{i_q r}.
 $$
+
+$\lambda^{(k)}$ are signed component weights. They are learned for even $k$
+(`signed_weights=True`) and fixed at one for odd $k$.
+
+### Why signed weights
+
+For even $k$, $\prod_q W^{(k)}_{i_q r}$ is invariant to $W^{(k)}_{\cdot r} \to -W^{(k)}_{\cdot r}$.
+Without $\lambda$, the sign of an even-order component can therefore only be changed through
+$U_{\cdot r}$, which the main effects also use: $U_{\cdot r}$ and $V_{\cdot r}$ would have to
+pass through zero together. The representable set of coefficients is the same with and
+without $\lambda$ (the sign of $U_{\cdot r}$ is free as long as $V_{\cdot r}$ follows), but the
+optimisation landscape is not. Starting from the true factors with the sign of one pairwise
+component reversed, the model without weights stayed in a poor local minimum in 53 of 90
+simulated data sets, the model with weights in none. With the default data-driven
+initialisation the two variants fail equally often (33 of 480 single starts at exact rank,
+0 of 480 with five restarts), i.e. the remaining local minima are not caused by signs.
+The weights are penalised together with $W^{(k)}$; otherwise the penalty on $W^{(k)}$ could be
+evaded by growing $\lambda^{(k)}$.
 
 $K$ is `max_order`. With `shared_gene_factors=False`, $U$ is replaced by an independent
 $U^{(k)}$ for each order (and ranks may differ per order).
@@ -27,7 +45,7 @@ three pairwise terms and one three-way term.
 Write $z_{ir} = W^{(k)}_{ir}$ for $i \in S_n$. The order-$k$ contribution is
 
 $$
-\sum_r U_{gr}\; e_k\big(\{z_{ir}\}_{i \in S_n}\big),
+\sum_r \lambda^{(k)}_r U_{gr}\; e_k\big(\{z_{ir}\}_{i \in S_n}\big),
 $$
 
 where $e_k$ is the elementary symmetric polynomial of degree $k$ (the "ANOVA kernel" of
@@ -79,18 +97,18 @@ for the cells of one condition $c$, so fitting the condition means with weights 
 4. If cells with exactly two perturbations exist: the mean residual of each observed pair after
    the additive fit is projected on the gene programs, giving for each program $r$ a symmetric
    matrix $M_r$ (zero on the diagonal and at unobserved pairs). The model can only represent
-   $w_r w_r^\top$ there, so if the dominant eigenvalue of $M_r$ is negative, the signs of
-   $U_{\cdot r}$ and $V_{\cdot r}$ are flipped together (which leaves $A$ unchanged), and $w_r$
-   starts at the leading eigenvector scaled by the square root of its eigenvalue.
+   $\pm w_r w_r^\top$ there: $\lambda^{(2)}_r$ starts at the sign of the dominant eigenvalue of
+   $M_r$ and $w_r$ at the corresponding eigenvector scaled by the square root of its absolute
+   eigenvalue. (With `signed_weights=False` the sign is put into $U_{\cdot r}$ and
+   $V_{\cdot r}$ instead, which leaves $A$ unchanged.)
 
-Step 4 matters: starting from the correct factors but with the sign of one gene program
-reversed, gradient-based optimisation reliably converges to a poor local minimum, because for
-even orders the sign cannot be absorbed by $W^{(k)}$.
+All other weights start at one.
 
 `init="random"` draws all factors from $N(0, \texttt{init\_scale}^2)$.
 
-With `n_init > 1`, restarts redraw the random parts and, for `init="svd"`, rotate the SVD basis
-by a random orthogonal matrix before step 4.
+Restarts (`n_init`, default 5) redraw the random parts and, for `init="svd"`, rotate the SVD
+basis by a random orthogonal matrix before step 4; weights of even orders $\ge 4$ get random
+signs. The run with the lowest objective is kept.
 
 ## Identifiability
 

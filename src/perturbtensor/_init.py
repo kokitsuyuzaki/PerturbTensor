@@ -88,9 +88,14 @@ def initialize_factors(
         squares from single-perturbation data and ``A`` is factorised by a
         truncated SVD, ``U = U_A sqrt(S)``, ``V = V_A sqrt(S)``.  Interaction
         factors ``W_k`` are drawn from ``N(0, (init_scale * rms(V))^2)``.  If
-        cells with exactly two perturbations exist, the sign of every gene
-        program and a spectral estimate of ``W_2`` are additionally derived
-        from the pair residuals (see ``_pairwise_spectral_init``).
+        cells with exactly two perturbations exist, the sign of every pairwise
+        interaction component and a spectral estimate of ``W_2`` are
+        additionally derived from the pair residuals (see
+        ``_pairwise_spectral_init``).  The sign goes into the weight
+        ``lambda_2`` when the module has signed weights and into the gene
+        program otherwise.  All other weights start at one, except that
+        restarts (``rotate=True``) draw the weights of even orders >= 4, for
+        which no data-driven sign is available, as random signs.
     ``init="random"``
         All factors are drawn from ``N(0, init_scale^2)``; the intercept is the
         mean of the control cells.
@@ -131,7 +136,7 @@ def initialize_factors(
         for k in orders:
             v = module.pert_factor(k)
             assign(v, randn(v.shape, init_scale))
-        return
+        return  # weights stay at one: the random gene factors already have random signs
 
     mu, A = estimate_additive_effects(X, Y, w, fit_intercept=module.fit_intercept)
     if module.fit_intercept:
@@ -171,13 +176,23 @@ def initialize_factors(
     for k in orders[1:]:
         pert[k] = randn((p, module.ranks[k]), init_scale * v_scale)
 
+    weight = {}
+    for k in orders[1:]:
+        if module.order_weight(k) is not None:
+            n_comp = module.ranks[k]
+            random_sign = rotate and k % 2 == 0 and k > 2
+            weight[k] = (_random_signs(n_comp, generator) if random_sign
+                         else torch.ones(n_comp, dtype=torch.float64))
+
     if 2 in gene:
         # Pairwise interactions cannot absorb the sign of a gene program
         # (w_i * w_j is unchanged by w -> -w), so pick it from the data.
         signs, w2 = _pairwise_spectral_init(X, Y, w, mu, A, gene[2].numpy())
         if signs is not None:
             signs_t = torch.from_numpy(signs)
-            if module.shared_gene_factors:
+            if 2 in weight:
+                weight[2] = signs_t
+            elif module.shared_gene_factors:
                 # Flipping (u_r, v_r) together leaves the main effects unchanged.
                 u1 *= signs_t
                 v1 *= signs_t
@@ -189,6 +204,13 @@ def initialize_factors(
         assign(module.pert_factor(k), pert[k])
         if k == 1 or not module.shared_gene_factors:
             assign(module.gene_factor(k), gene[k])
+        if k in weight:
+            assign(module.order_weight(k), weight[k])
+
+
+def _random_signs(n: int, generator: torch.Generator) -> torch.Tensor:
+    draws = torch.rand(n, generator=generator, dtype=torch.float64)
+    return torch.where(draws < 0.5, -1.0, 1.0).to(torch.float64)
 
 
 def _pairwise_spectral_init(

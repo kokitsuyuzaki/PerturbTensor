@@ -22,6 +22,8 @@ def rel_err(estimate, truth):
 def true_coefficients(factors, combos):
     k = len(combos[0])
     u, w = factors["gene"][k], factors["perturbation"][k]
+    if k in factors.get("weight", {}):
+        u = u * factors["weight"][k]
     return np.stack([u @ np.prod(w[list(c)], axis=0) for c in combos])
 
 
@@ -36,6 +38,70 @@ def holdout_split(n_perturbations, fraction, seed):
 
 
 # ----------------------------------------------------------- 6. known truth
+@pytest.mark.parametrize("signed_weights", [True, False])
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_recovers_truth_with_mixed_interaction_signs(signed_weights, seed):
+    """Interaction components of either sign relative to their gene program."""
+    d = simulate_data(G, P, R, noise=0.01, seed=seed, signed_weights=True)
+    assert set(np.sign(d.factors["weight"][2])) <= {-1.0, 1.0}
+    m = PerturbTensor(
+        rank=R, signed_weights=signed_weights, l2=1e-4, n_init=3, dtype="float64",
+        random_state=0,
+    ).fit(d.X, d.Y)
+    pairs = all_combos(P, 2)
+    assert rel_err(m.interaction_effect(pairs), true_coefficients(d.factors, pairs)) < 0.03
+    assert rel_err(m.main_effects(), d.factors["gene"][1] @ d.factors["perturbation"][1].T) < 0.02
+
+
+def test_signed_weights_escape_a_wrong_sign_start():
+    """Start at the truth with the sign of one pairwise component reversed.
+
+    With learnable weights the optimiser flips ``lambda_2[0]`` back; with fixed
+    weights the same error sits in ``(u_0, v_0)`` and cannot be undone without
+    destroying the main effects, so the fit stays in a poor local minimum.
+    """
+    from perturbtensor import pseudobulk
+    from perturbtensor.design import padded_indices
+    from perturbtensor.factors import FactorModule
+    from perturbtensor.losses import get_loss
+    from perturbtensor.model import _TrainingData
+
+    p, r, seed = 8, 2, 0
+    d = simulate_data(G, p, r, noise=0.1, seed=seed, signed_weights=True)
+    X, Y, n = pseudobulk(d.X, d.Y)
+    f, pairs = d.factors, all_combos(p, 2)
+    data = _TrainingData(
+        csr=X, Y=Y, weights=n, idx=torch.from_numpy(padded_indices(X)),
+        y=torch.as_tensor(Y), w=torch.as_tensor(n, dtype=torch.float64),
+    )
+    errors = {}
+    for signed in (True, False):
+        flip = np.asarray(f["weight"][2]).copy()
+        flip[0] *= -1
+        mod = FactorModule(G, p, {1: r, 2: r}, signed_weights=signed, dtype=torch.float64)
+        u, v = np.array(f["gene"][1]), np.array(f["perturbation"][1])
+        with torch.no_grad():
+            if signed:
+                mod.order_weight(2).copy_(torch.as_tensor(flip))
+            else:
+                u, v = u * flip, v * flip
+            mod.intercept.copy_(torch.as_tensor(f["intercept"]))
+            mod.gene_factor(1).copy_(torch.as_tensor(u))
+            mod.pert_factor(1).copy_(torch.as_tensor(v))
+            mod.pert_factor(2).copy_(torch.as_tensor(f["perturbation"][2]))
+        est = PerturbTensor(rank=r, signed_weights=signed)
+        est._optimize(mod, data, get_loss("gaussian"), 1e-3, {1: 1e-3, 2: 1e-3}, "lbfgs",
+                      None, torch.Generator().manual_seed(0))
+        with torch.no_grad():
+            uk, w = mod.gene_factor(2), mod.pert_factor(2)
+            if signed:
+                uk = uk * mod.order_weight(2)
+            est_t2 = np.stack([(uk @ (w[i] * w[j])).numpy() for i, j in pairs])
+        errors[signed] = rel_err(est_t2, true_coefficients(f, pairs))
+    assert errors[True] < 0.05
+    assert errors[False] > 0.2
+
+
 @pytest.mark.parametrize("shared", [True, False])
 @pytest.mark.parametrize("seed", [0, 1])
 def test_recovers_second_order_truth(shared, seed):
@@ -55,7 +121,7 @@ def test_recovers_second_order_truth(shared, seed):
 
 def test_recovers_third_order_truth():
     d = simulate_data(G, P, R, max_order=3, orders=(0, 1, 2, 3), noise=0.01, seed=2)
-    m = PerturbTensor(rank=6, max_order=3, l2=1e-4, dtype="float64", random_state=0).fit(
+    m = PerturbTensor(rank=6, max_order=3, l2=1e-4, n_init=1, dtype="float64", random_state=0).fit(
         d.X, d.Y
     )
     f = d.factors
@@ -158,7 +224,7 @@ def test_svd_init_starts_lower_and_is_more_reliable_than_random():
     for seed in range(4):
         train, _ = holdout_split(10, 0.25, seed)
         d = simulate_data(G, 10, R, combos=[()] + all_combos(10, 1) + train, noise=0.05, seed=seed)
-        kw = dict(rank=3, l2=1e-3, dtype="float64", random_state=0)
+        kw = dict(n_init=1, rank=3, l2=1e-3, dtype="float64", random_state=0)
         svd = PerturbTensor(init="svd", **kw).fit(d.X, d.Y)
         rnd = PerturbTensor(init="random", **kw).fit(d.X, d.Y)
         assert svd.history_["loss"][0] < rnd.history_["loss"][0]
@@ -188,7 +254,7 @@ def test_adam_decreases_the_objective(batch_size):
 
 def test_adam_and_lbfgs_reach_the_same_objective():
     d = simulate_data(G, P, R, noise=0.1, seed=9)
-    kw = dict(rank=4, l2=1e-2, dtype="float64", random_state=0)
+    kw = dict(n_init=1, rank=4, l2=1e-2, dtype="float64", random_state=0)
     lbfgs = PerturbTensor(optimizer="lbfgs", tol=1e-10, **kw).fit(d.X, d.Y)
     adam = PerturbTensor(optimizer="adam", lr=0.02, max_epochs=6000, tol=1e-10, **kw).fit(d.X, d.Y)
     assert adam.objective_ == pytest.approx(lbfgs.objective_, rel=2e-2)
@@ -205,7 +271,7 @@ def test_convergence_flag_and_early_stop():
 
 def test_per_order_regularisation():
     d = simulate_data(G, P, R, noise=0.05, seed=11)
-    kw = dict(rank=3, l2=1e-4, dtype="float64", random_state=0, max_epochs=100)
+    kw = dict(n_init=1, rank=3, l2=1e-4, dtype="float64", random_state=0, max_epochs=100)
     free = PerturbTensor(**kw).fit(d.X, d.Y)
     damped = PerturbTensor(l2_orders={2: 1e3}, **kw).fit(d.X, d.Y)
     listed = PerturbTensor(l2_orders=[1e-4, 1e3], **kw).fit(d.X, d.Y)
@@ -233,7 +299,7 @@ def test_sample_weight_equals_row_duplication():
     d = simulate_data(G, P, R, n_cells_per_combo=2, noise=0.2, seed=13)
     weights = np.where(np.arange(d.X.shape[0]) % 2 == 0, 3.0, 1.0)
     rep = np.repeat(np.arange(d.X.shape[0]), weights.astype(int))
-    kw = dict(rank=3, l2=1e-2, dtype="float64", random_state=0, tol=1e-12, max_epochs=300)
+    kw = dict(n_init=1, rank=3, l2=1e-2, dtype="float64", random_state=0, tol=1e-12, max_epochs=300)
     weighted = PerturbTensor(**kw).fit(d.X, d.Y, sample_weight=weights)
     duplicated = PerturbTensor(**kw).fit(d.X[rep], d.Y[rep])
     np.testing.assert_allclose(weighted.predict(d.X), duplicated.predict(d.X), atol=1e-4)
@@ -244,7 +310,7 @@ def test_sample_weight_equals_row_duplication():
 @pytest.mark.parametrize("optimizer, epochs", [("adam", 100), ("lbfgs", 3)])
 def test_cpu_and_gpu_agree(optimizer, epochs):
     d = simulate_data(G, P, R, max_order=3, orders=(0, 1, 2, 3), noise=0.1, seed=14)
-    kw = dict(rank=4, max_order=3, optimizer=optimizer, max_epochs=epochs, tol=0.0,
+    kw = dict(n_init=1, rank=4, max_order=3, optimizer=optimizer, max_epochs=epochs, tol=0.0,
               dtype="float64", random_state=0)
     cpu = PerturbTensor(device="cpu", **kw).fit(d.X, d.Y)
     gpu = PerturbTensor(device="cuda", **kw).fit(d.X, d.Y)

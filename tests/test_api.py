@@ -11,7 +11,7 @@ from perturbtensor.reference import naive_predict_loops
 from perturbtensor.simulate import all_combos
 
 P = 6
-FAST = dict(rank=3, max_epochs=15, random_state=0, dtype="float64")
+FAST = dict(n_init=1, rank=3, max_epochs=15, random_state=0, dtype="float64")
 
 
 @pytest.fixture(scope="module")
@@ -129,6 +129,9 @@ def test_get_factors_layout(model):
     for k in (1, 2, 3):
         assert f["gene"][k].shape == (20, 3) and f["perturbation"][k].shape == (P, 3)
         np.testing.assert_array_equal(f["gene"][k], f["gene"][1])
+    assert set(f["weight"]) == {1, 2, 3}
+    np.testing.assert_array_equal(f["weight"][1], np.ones(3))
+    assert f["weight"][2].shape == (3,)
     # returned arrays are copies
     f["perturbation"][2][:] = 0
     assert np.abs(model.get_factors()["perturbation"][2]).max() > 0
@@ -147,6 +150,29 @@ def test_save_and_load_roundtrip(model, data, tmp_path):
     np.testing.assert_array_equal(
         loaded.interaction_effect(("p0", "p3")), model.interaction_effect((0, 3))
     )
+
+
+def test_unsigned_model_and_version1_files(data, tmp_path):
+    """signed_weights=False is the version-0.1 model; its files (format 1) still load."""
+    m = PerturbTensor(rank=3, signed_weights=False, max_epochs=5, random_state=0)
+    m.fit(data.X, data.Y)
+    assert [n for n, _ in m.module_.named_parameters() if n.startswith("weight")] == []
+    f = m.get_factors()
+    np.testing.assert_array_equal(f["weight"][2], np.ones(3))
+    np.testing.assert_allclose(
+        m.interaction_effect((1, 4)),
+        f["gene"][2] @ (f["perturbation"][2][1] * f["perturbation"][2][4]),
+        rtol=1e-5, atol=1e-6,
+    )
+    path = tmp_path / "old.pt"
+    m.save(path)
+    payload = torch.load(path, weights_only=True)
+    payload["format_version"] = 1
+    del payload["params"]["signed_weights"]
+    torch.save(payload, path)
+    loaded = PerturbTensor.load(path)
+    assert loaded.signed_weights is False
+    np.testing.assert_array_equal(loaded.predict(data.X), m.predict(data.X))
 
 
 def test_save_and_load_independent_ranks(data, tmp_path):
@@ -170,7 +196,7 @@ def test_same_seed_is_reproducible_and_seeds_differ(data):
 
 
 def test_minibatch_seed_reproducible(data):
-    kw = dict(rank=3, batch_size=32, max_epochs=3, random_state=5)
+    kw = dict(n_init=1, rank=3, batch_size=32, max_epochs=3, random_state=5)
     a = PerturbTensor(**kw).fit(data.X, data.Y)
     b = PerturbTensor(**kw).fit(data.X, data.Y)
     assert a.optimizer_ == "adam"
