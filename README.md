@@ -199,6 +199,10 @@ the random parts.
   fail, and a larger `rank` plus restarts is needed. Too large a rank, however, weakens the
   identifiability of *unobserved* combinations when few combinations were measured.
   `init="svd"` is markedly more reliable than `init="random"`. Check `restart_objectives_`.
+  When only a minority of the pairs is observed (about 20–40% in simulations with 20
+  perturbations), five restarts still end in local minima whose objective is worse than that
+  of a fit started at the true factors, and held-out pairs are then predicted poorly; see the
+  [PoC report](https://github.com/kokitsuyuzaki/PerturbTensor-experiments/blob/main/docs/PoC_report.md).
 * **One component, one rank-one pattern.** Within one component the pairwise interaction
   pattern on a gene program is $`\lambda_r w_r w_r^\top`$: rank one, of either sign. A general
   symmetric interaction matrix on one program needs several components. The data-driven sign
