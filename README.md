@@ -14,37 +14,37 @@ can be predicted. Coefficient tensors are never materialised.
 
 ## Model
 
-Let $N$ be the number of cells (or samples), $G$ genes, $P$ candidate perturbations and $R$
-the latent rank. The inputs are a binary multi-hot design $X \in \{0,1\}^{N \times P}$
-(all-zero rows are unperturbed controls) and an expression matrix $Y \in \mathbb{R}^{N \times G}$.
+Let $`N`$ be the number of cells (or samples), $`G`$ genes, $`P`$ candidate perturbations and $`R`$
+the latent rank. The inputs are a binary multi-hot design $`X \in \{0,1\}^{N \times P}`$
+(all-zero rows are unperturbed controls) and an expression matrix $`Y \in \mathbb{R}^{N \times G}`$.
 
-$$
+```math
 \hat y_{ng} = \mu_g + \sum_i X_{ni} A_{gi}
             + \sum_{i<j} X_{ni} X_{nj}\, T^{(2)}_{gij}
             + \sum_{i<j<l} X_{ni} X_{nj} X_{nl}\, T^{(3)}_{gijl} + \cdots
-$$
+```
 
-$$
+```math
 A_{gi} = \sum_{r=1}^{R} U_{gr} V_{ir}, \qquad
 T^{(k)}_{g i_1 \cdots i_k} = \sum_{r=1}^{R} \lambda^{(k)}_r U_{gr} \prod_{q=1}^{k} W^{(k)}_{i_q r}
-$$
+```
 
 | Symbol | Shape | Meaning |
 | --- | --- | --- |
-| $\mu$ | $G$ | baseline (control) expression |
-| $U$ | $G \times R$ | gene factors (expression programs), **shared by all orders** |
-| $V$ | $P \times R$ | perturbation factors of the main effects |
-| $W^{(k)}$ | $P \times R$ | perturbation factors of the order-$k$ interaction |
-| $\lambda^{(k)}$ | $R$ | signed component weights; learned for even $k$, fixed at 1 for odd $k$ |
+| $`\mu`$ | $`G`$ | baseline (control) expression |
+| $`U`$ | $`G \times R`$ | gene factors (expression programs), **shared by all orders** |
+| $`V`$ | $`P \times R`$ | perturbation factors of the main effects |
+| $`W^{(k)}`$ | $`P \times R`$ | perturbation factors of the order-$`k`$ interaction |
+| $`\lambda^{(k)}`$ | $`R`$ | signed component weights; learned for even $`k`$, fixed at 1 for odd $`k`$ |
 
-* Main effects ($A$) and non-additive interactions ($T^{(k)}$, $k \ge 2$) are separate terms.
-* $T^{(k)}$ is symmetric in its perturbation indices (a partially symmetric CP tensor), so
+* Main effects ($`A`$) and non-additive interactions ($`T^{(k)}`$, $`k \ge 2`$) are separate terms.
+* $`T^{(k)}`$ is symmetric in its perturbation indices (a partially symmetric CP tensor), so
   the model does not depend on the order in which perturbations are listed.
-* Only distinct indices $i_1 < \dots < i_k$ enter: a perturbation does not interact with itself.
-* For even $k$ the product $\prod_q W^{(k)}_{i_q r}$ cannot change sign, so the signed weight
-  $\lambda^{(k)}_r$ lets an interaction component have either sign relative to the gene
+* Only distinct indices $`i_1 < \dots < i_k`$ enter: a perturbation does not interact with itself.
+* For even $`k`$ the product $`\prod_q W^{(k)}_{i_q r}`$ cannot change sign, so the signed weight
+  $`\lambda^{(k)}_r`$ lets an interaction component have either sign relative to the gene
   program it shares with the main effects (`signed_weights=False` fixes all weights at 1).
-* `shared_gene_factors=False` gives every order its own $U^{(k)}$ (for ablation studies).
+* `shared_gene_factors=False` gives every order its own $`U^{(k)}`$ (for ablation studies).
 
 The model is a coupled matrix–tensor factorisation and is closely related to partially
 symmetric CP decomposition, multi-output tensor regression and higher-order factorization
@@ -52,31 +52,31 @@ machines.
 
 ### Objective
 
-$$
+```math
 \min_{\mu, U, V, W}\;
 \frac{1}{2\sum_n w_n} \sum_n w_n \lVert y_n - \hat y_n \rVert_2^2
 + \frac{\lambda_U}{2} \lVert U \rVert_F^2
 + \frac{\lambda_1}{2} \lVert V \rVert_F^2
 + \sum_{k \ge 2} \frac{\alpha_k}{2} \big( \lVert W^{(k)} \rVert_F^2 + \lVert \lambda^{(k)} \rVert_2^2 \big)
-$$
+```
 
-with optional sample weights $w_n$ and a separate penalty $\alpha_k$ per order (`l2_orders`;
-$\lambda_U$ is `l2_gene`, $\lambda_1$ the order-1 penalty).
+with optional sample weights $`w_n`$ and a separate penalty $`\alpha_k`$ per order (`l2_orders`;
+$`\lambda_U`$ is `l2_gene`, $`\lambda_1`$ the order-1 penalty).
 
 ### Computation without coefficient tensors
 
-With $S_n$ the perturbations of cell $n$, the order-$k$ part of the prediction is
-$\sum_r U_{gr}\, e_k\big(\{W^{(k)}_{ir} : i \in S_n\}\big)$, where $e_k$ is the elementary
-symmetric polynomial of degree $k$:
+With $`S_n`$ the perturbations of cell $`n`$, the order-$`k`$ part of the prediction is
+$`\sum_r U_{gr}\, e_k\big(\{W^{(k)}_{ir} : i \in S_n\}\big)`$, where $`e_k`$ is the elementary
+symmetric polynomial of degree $`k`$:
 
 * order 2 uses the factorization-machines identity
-  $e_2(z) = \tfrac12\big[(\sum_i z_i)^2 - \sum_i z_i^2\big]$;
-* higher orders use the dynamic programme $e_j \leftarrow e_j + z_i\, e_{j-1}$
+  $`e_2(z) = \tfrac12\big[(\sum_i z_i)^2 - \sum_i z_i^2\big]`$;
+* higher orders use the dynamic programme $`e_j \leftarrow e_j + z_i\, e_{j-1}`$
   (subtraction-free and stable); Newton's identities are available as an alternative.
 
-The design is stored as an $N \times L$ index array ($L$ = largest number of perturbations in
-one cell). One pass costs $O(N L R k + N R G)$ time; memory is $O((G + kP)R)$ for the
-parameters, never $O(G P^k)$.
+The design is stored as an $`N \times L`$ index array ($`L`$ = largest number of perturbations in
+one cell). One pass costs $`O(N L R k + N R G)`$ time; memory is $`O((G + kP)R)`$ for the
+parameters, never $`O(G P^k)`$.
 
 ## Installation
 
@@ -161,10 +161,10 @@ See [`examples/quickstart.py`](examples/quickstart.py),
 
 | Parameter | Default | Description |
 | --- | --- | --- |
-| `rank` | `10` | latent rank $R$ (a list gives one rank per order when gene factors are not shared) |
+| `rank` | `10` | latent rank $`R`$ (a list gives one rank per order when gene factors are not shared) |
 | `max_order` | `2` | highest interaction order (`1` = additive low-rank model) |
-| `shared_gene_factors` | `True` | share $U$ across orders, or learn one $U^{(k)}$ per order |
-| `signed_weights` | `True` | learn signed component weights $\lambda^{(k)}$ for even orders |
+| `shared_gene_factors` | `True` | share $`U`$ across orders, or learn one $`U^{(k)}`$ per order |
+| `signed_weights` | `True` | learn signed component weights $`\lambda^{(k)}`$ for even orders |
 | `l2`, `l2_gene`, `l2_orders` | `1e-3` | L2 penalties; `l2_orders={2: 0.1, 3: 1.0}` sets them per order |
 | `optimizer` | `"auto"` | `"lbfgs"` (full batch), `"adam"` (supports `batch_size`), `"auto"` picks by `batch_size` |
 | `init` | `"svd"` | SVD of the single-perturbation coefficient matrix, or `"random"` |
@@ -176,21 +176,21 @@ Full details are in the [API reference](docs/api.md) and the docstrings.
 
 ### Initialisation
 
-`init="svd"` estimates $\mu$ and $A$ by least squares from control and single-perturbation
-cells and sets $U = U_A S^{1/2}$, $V = V_A S^{1/2}$ from the truncated SVD of $A$.
+`init="svd"` estimates $`\mu`$ and $`A`$ by least squares from control and single-perturbation
+cells and sets $`U = U_A S^{1/2}`$, $`V = V_A S^{1/2}`$ from the truncated SVD of $`A`$.
 Interaction factors are never initialised at zero (zero is a stationary point for every order
-≥ 2). If cells with exactly two perturbations are present, the sign $\lambda^{(2)}_r = \pm 1$ of
-each pairwise component and a spectral estimate of $W^{(2)}$ are derived from the pair
+≥ 2). If cells with exactly two perturbations are present, the sign $`\lambda^{(2)}_r = \pm 1`$ of
+each pairwise component and a spectral estimate of $`W^{(2)}`$ are derived from the pair
 residuals. Restarts (`n_init`) rotate the SVD basis by a random orthogonal matrix and redraw
 the random parts.
 
 ## Limitations
 
-* **Single perturbations cannot identify interactions.** Order-$k$ terms are informed only by
-  cells with at least $k$ perturbations. If the data contain none, the penalty shrinks
-  $W^{(k)}$ to zero (a warning is raised) and predictions are additive.
-* **A perturbation needs to occur in some observed combination.** $W^{(k)}_{i\cdot}$ is learned
-  from order-$k$ combinations containing $i$. For a perturbation seen only alone, interactions
+* **Single perturbations cannot identify interactions.** Order-$`k`$ terms are informed only by
+  cells with at least $`k`$ perturbations. If the data contain none, the penalty shrinks
+  $`W^{(k)}`$ to zero (a warning is raised) and predictions are additive.
+* **A perturbation needs to occur in some observed combination.** $`W^{(k)}_{i\cdot}`$ is learned
+  from order-$`k`$ combinations containing $`i`$. For a perturbation seen only alone, interactions
   shrink to zero and unseen combinations are predicted additively.
 * **Non-convex objective.** Single fits can end in local minima, most often when `rank` equals
   the true rank exactly; this is why `n_init` defaults to 5. In simulations with pairwise
@@ -200,7 +200,7 @@ the random parts.
   identifiability of *unobserved* combinations when few combinations were measured.
   `init="svd"` is markedly more reliable than `init="random"`. Check `restart_objectives_`.
 * **One component, one rank-one pattern.** Within one component the pairwise interaction
-  pattern on a gene program is $\lambda_r w_r w_r^\top$: rank one, of either sign. A general
+  pattern on a gene program is $`\lambda_r w_r w_r^\top`$: rank one, of either sign. A general
   symmetric interaction matrix on one program needs several components. The data-driven sign
   initialisation exists for order 2 only; for order 4 and above, restarts draw random signs.
 * **Factors are not unique.** Components can be permuted, rescaled and sign-flipped. Compare
@@ -210,7 +210,7 @@ the random parts.
   (`perturbtensor.losses`) so that count likelihoods such as the negative binomial can be added.
 * **Binary design.** No dosage, guide-level efficiency, or repeated perturbations; no cell-level
   covariates (batch, cell cycle) yet.
-* **Dense expression.** $Y$ is densified in memory; restrict to highly variable genes or use
+* **Dense expression.** $`Y`$ is densified in memory; restrict to highly variable genes or use
   pseudo-bulk profiles for large data sets.
 
 ## Development
