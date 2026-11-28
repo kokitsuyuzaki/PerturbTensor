@@ -143,7 +143,9 @@ class PerturbTensor:
     objective_ : float
         Full-data objective at the returned solution.
     restart_objectives_ : list of float
-        Final objective of every restart (length ``n_init``).
+        Final objective of every restart (length ``n_init``); ``inf`` for a
+        restart that diverged (such restarts are skipped with a warning, and
+        an error is raised only if all of them diverge).
     n_epochs_ : int
     converged_ : bool
     n_genes_, n_perturbations_ : int
@@ -422,14 +424,27 @@ class PerturbTensor:
                 generator=generator, rotate=restart > 0,
             )
             module.to(device)
-            final, history, epoch, converged = self._optimize(
-                module, data, loss, l2_gene, l2_orders, optimizer, batch_size, generator
-            )
+            try:
+                final, history, epoch, converged = self._optimize(
+                    module, data, loss, l2_gene, l2_orders, optimizer, batch_size, generator
+                )
+            except FloatingPointError as err:
+                # A diverged restart must not discard the others.
+                failure = err
+                restart_objectives.append(float("inf"))
+                warnings.warn(
+                    f"restart {restart + 1}/{self.n_init} diverged and is ignored ({err})",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
             restart_objectives.append(final)
             if self.verbose and self.n_init > 1:
                 print(f"[PerturbTensor] init {restart + 1}/{self.n_init}  objective {final:.6g}")
             if best is None or final < best[0]:
                 best = (final, module, history, epoch, converged)
+        if best is None:
+            raise FloatingPointError(f"all {self.n_init} restarts diverged: {failure}")
         final, module, history, epoch, converged = best
         module.eval()
         self.module_ = module

@@ -232,6 +232,33 @@ def test_svd_init_starts_lower_and_is_more_reliable_than_random():
     assert wins >= 3
 
 
+def test_diverged_restart_is_skipped(monkeypatch):
+    """One diverging restart must not make the whole fit fail."""
+    d = simulate_data(G, P, R, noise=0.1, seed=0)
+    original = PerturbTensor._optimize
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise FloatingPointError("objective became non-finite at epoch 4")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(PerturbTensor, "_optimize", flaky)
+    m = PerturbTensor(rank=R, n_init=3, max_epochs=5, random_state=0)
+    with pytest.warns(RuntimeWarning, match="diverged"):
+        m.fit(d.X, d.Y)
+    assert m.restart_objectives_[1] == float("inf")
+    assert m.objective_ == min(m.restart_objectives_) < float("inf")
+
+    monkeypatch.setattr(
+        PerturbTensor, "_optimize",
+        lambda self, *a, **k: (_ for _ in ()).throw(FloatingPointError("non-finite")),
+    )
+    with pytest.warns(RuntimeWarning), pytest.raises(FloatingPointError, match="all 2"):
+        PerturbTensor(rank=R, n_init=2, random_state=0).fit(d.X, d.Y)
+
+
 def test_restarts_keep_the_best_run():
     d = simulate_data(G, P, R, noise=0.05, seed=7)
     m = PerturbTensor(rank=R, init="random", n_init=4, dtype="float64", random_state=0)
