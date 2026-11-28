@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+site/
+.ipynb_checkpoints/
+*.pt
+*.h5ad
+.venv/
+.conda-env/
+.DS_Store
