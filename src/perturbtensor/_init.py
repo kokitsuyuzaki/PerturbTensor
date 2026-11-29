@@ -235,22 +235,10 @@ def _pairwise_spectral_init(
     Returns ``(None, None)`` when there are no cells with exactly two
     perturbations.
     """
-    nnz = np.diff(X.indptr)
-    rows = np.flatnonzero(nnz == 2)
-    if rows.size == 0:
+    i, j, mean, _ = _pair_means(X, Y, w)
+    if i is None:
         return None, None
     p = X.shape[1]
-    pairs = X.indices.reshape(-1)[
-        (X.indptr[rows][:, None] + np.arange(2)[None, :]).reshape(-1)
-    ].reshape(-1, 2)
-    code = pairs[:, 0] * p + pairs[:, 1]
-    uniq, inverse = np.unique(code, return_inverse=True)
-    wr = w[rows]
-    weight = np.bincount(inverse, weights=wr, minlength=uniq.size)
-    keep = weight > 0
-    agg = sp.csr_matrix((wr, (inverse, np.arange(rows.size))), shape=(uniq.size, rows.size))
-    mean = (agg @ np.asarray(Y[rows], dtype=np.float64))[keep] / weight[keep, None]
-    i, j = uniq[keep] // p, uniq[keep] % p
     delta = mean - mu[None, :] - A[:, i].T - A[:, j].T  # (n_pairs, G)
     coef = np.linalg.lstsq(U, delta.T, rcond=None)[0].T  # (n_pairs, R)
 
@@ -269,3 +257,28 @@ def _pairwise_spectral_init(
             lam, vec = evals[-1], evecs[:, -1]
         w2[:, comp] = np.sqrt(max(lam, 0.0)) * vec
     return signs, w2
+
+
+def _pair_means(X: sp.csr_matrix, Y: np.ndarray, w: np.ndarray):
+    """Weighted mean profile of every pair observed in rows with exactly two perturbations.
+
+    Returns ``(i, j, mean, weight)`` with ``i < j`` (index arrays), ``mean`` of shape
+    ``(n_pairs, G)`` and the total weight of each pair, or four ``None`` if there are
+    no such rows.
+    """
+    nnz = np.diff(X.indptr)
+    rows = np.flatnonzero(nnz == 2)
+    if rows.size == 0:
+        return None, None, None, None
+    p = X.shape[1]
+    pairs = np.sort(X.indices.reshape(-1)[
+        (X.indptr[rows][:, None] + np.arange(2)[None, :]).reshape(-1)
+    ].reshape(-1, 2), axis=1)
+    code = pairs[:, 0] * p + pairs[:, 1]
+    uniq, inverse = np.unique(code, return_inverse=True)
+    wr = w[rows]
+    weight = np.bincount(inverse, weights=wr, minlength=uniq.size)
+    keep = weight > 0
+    agg = sp.csr_matrix((wr, (inverse, np.arange(rows.size))), shape=(uniq.size, rows.size))
+    mean = (agg @ np.asarray(Y[rows], dtype=np.float64))[keep] / weight[keep, None]
+    return uniq[keep] // p, uniq[keep] % p, mean, weight[keep]

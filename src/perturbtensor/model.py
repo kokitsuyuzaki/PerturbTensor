@@ -13,6 +13,7 @@ import scipy.sparse as sp
 import torch
 
 from ._init import initialize_factors
+from ._two_stage import two_stage_estimate
 from ._version import __version__
 from .design import _normalize_combo, as_csr_design, combos_to_design, padded_indices
 from .factors import FactorModule
@@ -24,6 +25,7 @@ __all__ = ["PerturbTensor", "NotFittedError"]
 
 _FORMAT_VERSION = 2
 _OPTIMIZERS = ("auto", "adam", "lbfgs")
+_ESTIMATIONS = ("joint", "two_stage", "two_stage_refine")
 _DTYPES = {"float32": torch.float32, "float64": torch.float64}
 _PREDICT_CHUNK = 8192
 
@@ -120,6 +122,31 @@ class PerturbTensor:
         the SVD basis and redraw the random interaction factors.  Low-rank
         fits are non-convex; restarts guard against poor local minima.  The
         cost of a fit is proportional to ``n_init``.
+    estimation : {"joint", "two_stage", "two_stage_refine"}
+        ``"joint"`` (default) optimises all factors together.  ``"two_stage"``
+        first estimates the intercept and the main effects from controls and
+        single perturbations (least squares, rank-``R`` truncated SVD), then
+        fits the pairwise interaction factors in that gene space from many
+        starting points (see ``gene_basis`` and ``refit_main_effects``).
+        ``"two_stage_refine"`` additionally refines all factors jointly from
+        that solution.  The model is the same in all cases.  The two-stage
+        variants require ``max_order=2``, shared gene factors, the Gaussian
+        loss and full-batch training.
+    gene_basis : {"subspace", "fixed"}
+        Two-stage estimation only.  ``"subspace"`` keeps only the *span* of the
+        stage-1 gene factors and estimates the basis within it, ``U = B Q``
+        (the SVD basis of the main effects is arbitrary up to rotation, whereas
+        the interaction components are not).  ``"fixed"`` keeps the SVD basis
+        itself and estimates only ``W_2`` and ``lambda_2``.
+    refit_main_effects : bool
+        Two-stage estimation only.  If true (default), stage 2 re-estimates
+        the intercept and the main effects inside the stage-1 gene space
+        together with the interaction factors (they enter linearly and are
+        eliminated exactly).  If false, the stage-1 intercept and main effects
+        are held fixed and only the pair residuals are fitted; errors of the
+        stage-1 estimates then propagate into the interactions.
+    n_init_stage2 : int
+        Number of starting points of the (small) stage-2 problem.
     esp_method : {"auto", "dp", "newton"}
         Algorithm for the elementary symmetric polynomials of order >= 2.
     lbfgs_max_iter : int
@@ -145,7 +172,11 @@ class PerturbTensor:
     restart_objectives_ : list of float
         Final objective of every restart (length ``n_init``); ``inf`` for a
         restart that diverged (such restarts are skipped with a warning, and
-        an error is raised only if all of them diverge).
+        an error is raised only if all of them diverge).  For two-stage
+        estimation: the stage-2 objective of every stage-2 starting point.
+    stage2_objective_ : float
+        Two-stage estimation only: best stage-2 objective (a different function
+        from ``objective_``, which is always the joint objective).
     n_epochs_ : int
     converged_ : bool
     n_genes_, n_perturbations_ : int
@@ -183,6 +214,10 @@ class PerturbTensor:
         init: str = "svd",
         init_scale: float = 0.1,
         n_init: int = 5,
+        estimation: str = "joint",
+        gene_basis: str = "subspace",
+        refit_main_effects: bool = True,
+        n_init_stage2: int = 100,
         esp_method: str = "auto",
         lbfgs_max_iter: int = 20,
         device: str = "cpu",
@@ -208,6 +243,10 @@ class PerturbTensor:
         self.init = init
         self.init_scale = init_scale
         self.n_init = n_init
+        self.estimation = estimation
+        self.gene_basis = gene_basis
+        self.refit_main_effects = refit_main_effects
+        self.n_init_stage2 = n_init_stage2
         self.esp_method = esp_method
         self.lbfgs_max_iter = lbfgs_max_iter
         self.device = device
@@ -235,6 +274,10 @@ class PerturbTensor:
         "init",
         "init_scale",
         "n_init",
+        "estimation",
+        "gene_basis",
+        "refit_main_effects",
+        "n_init_stage2",
         "esp_method",
         "lbfgs_max_iter",
         "device",
@@ -381,6 +424,20 @@ class PerturbTensor:
             optimizer = "lbfgs" if batch_size is None else "adam"
         if batch_size is not None and optimizer == "lbfgs":
             raise ValueError("optimizer='lbfgs' is full-batch; use batch_size=None or 'adam'")
+        if self.estimation not in _ESTIMATIONS:
+            raise ValueError(f"estimation must be one of {_ESTIMATIONS}, got {self.estimation!r}")
+        two_stage = self.estimation != "joint"
+        if two_stage:
+            if self.gene_basis not in ("subspace", "fixed"):
+                raise ValueError("gene_basis must be 'subspace' or 'fixed'")
+            if self.n_init_stage2 < 1:
+                raise ValueError("n_init_stage2 must be >= 1")
+            if (self.max_order != 2 or not self.shared_gene_factors or loss.name != "gaussian"
+                    or optimizer != "lbfgs"):
+                raise ValueError(
+                    "two-stage estimation requires max_order=2, shared_gene_factors=True, "
+                    "loss='gaussian' and full-batch L-BFGS"
+                )
 
         max_cells_order = int(np.diff(csr.indptr).max()) if n else 0
         if max_cells_order < self.max_order:
@@ -408,7 +465,11 @@ class PerturbTensor:
         )
         best = None
         restart_objectives = []
-        for restart in range(int(self.n_init)):
+        if two_stage:
+            best, restart_objectives = self._fit_two_stage(
+                data, ranks, loss, l2_gene, l2_orders, generator, dtype, device
+            )
+        for restart in range(0 if two_stage else int(self.n_init)):
             module = FactorModule(
                 n_genes=g,
                 n_perturbations=p,
@@ -460,6 +521,69 @@ class PerturbTensor:
         self.perturbation_names_ = perturbation_names
         self.gene_names_ = gene_names
         return self
+
+    def _fit_two_stage(self, data, ranks, loss, l2_gene, l2_orders, generator, dtype, device):
+        """Stages 1-2 (see :mod:`perturbtensor._two_stage`) and the optional joint refinement."""
+        seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator))
+        est = two_stage_estimate(
+            data.csr, data.Y, data.weights, ranks[1], l2_gene, l2_orders[2],
+            basis=self.gene_basis, refit_main=bool(self.refit_main_effects),
+            fit_intercept=self.fit_intercept,
+            n_init=int(self.n_init_stage2), seed=seed,
+        )
+        module = FactorModule(
+            n_genes=data.Y.shape[1],
+            n_perturbations=data.csr.shape[1],
+            ranks=ranks,
+            shared_gene_factors=True,
+            signed_weights=self.signed_weights,
+            fit_intercept=self.fit_intercept,
+            esp_method=self.esp_method,
+            dtype=dtype,
+        )
+        U, V, signs = est["U"], est["V"], est["weight"]
+        if module.order_weight(2) is None:
+            # No weights: flipping (u_r, v_r) together keeps the main effects.
+            U, V = U * signs, V * signs
+        with torch.no_grad():
+            if self.fit_intercept:
+                module.intercept.copy_(torch.as_tensor(est["intercept"], dtype=dtype))
+            module.gene_factor(1).copy_(torch.as_tensor(U, dtype=dtype))
+            module.pert_factor(1).copy_(torch.as_tensor(V, dtype=dtype))
+            module.pert_factor(2).copy_(torch.as_tensor(est["W"], dtype=dtype))
+            if module.order_weight(2) is not None:
+                module.order_weight(2).copy_(torch.as_tensor(signs, dtype=dtype))
+        module.to(device)
+        self.stage2_objective_ = est["objective"]
+
+        def joint_objective() -> float:
+            with torch.no_grad():
+                per_sample = loss.per_sample(module(data.idx), data.y)
+                term = (per_sample.mean() if data.w is None
+                        else (data.w * per_sample).sum() / data.w.sum())
+                return float(term + module.penalty(l2_gene, l2_orders))
+
+        final = joint_objective()
+        history: dict[str, list] = {
+            "epoch": [], "loss": [], "data_loss": [], "penalty": [], "time": []
+        }
+        epoch, converged = 0, True
+        if self.estimation == "two_stage_refine":
+            state = {k: v.detach().clone() for k, v in module.state_dict().items()}
+            try:
+                final, history, epoch, converged = self._optimize(
+                    module, data, loss, l2_gene, l2_orders, "lbfgs", None, generator
+                )
+            except FloatingPointError as err:
+                module.load_state_dict(state)
+                warnings.warn(
+                    f"joint refinement diverged; keeping the stage-2 solution ({err})",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+        if not np.isfinite(final):
+            raise FloatingPointError("two-stage estimation produced a non-finite objective")
+        return (final, module, history, epoch, converged), est["objectives"]
 
     def _optimize(
         self,
@@ -832,6 +956,7 @@ class PerturbTensor:
                 "history": self.history_,
                 "objective": self.objective_,
                 "restart_objectives": self.restart_objectives_,
+                "stage2_objective": getattr(self, "stage2_objective_", None),
                 "n_epochs": self.n_epochs_,
                 "converged": self.converged_,
                 "n_genes": self.n_genes_,
@@ -879,6 +1004,8 @@ class PerturbTensor:
         model.history_ = fitted["history"]
         model.objective_ = fitted["objective"]
         model.restart_objectives_ = fitted["restart_objectives"]
+        if fitted.get("stage2_objective") is not None:
+            model.stage2_objective_ = fitted["stage2_objective"]
         model.n_epochs_ = fitted["n_epochs"]
         model.converged_ = fitted["converged"]
         model.n_genes_ = fitted["n_genes"]

@@ -110,6 +110,62 @@ Restarts (`n_init`, default 5) redraw the random parts and, for `init="svd"`, ro
 basis by a random orthogonal matrix before step 4; weights of even orders $\ge 4$ get random
 signs. The run with the lowest objective is kept.
 
+## Two-stage estimation
+
+`estimation="two_stage"` fits the same pairwise model ($K = 2$, shared $U$, Gaussian loss) in
+two steps. The model and the penalties are not changed.
+
+**Stage 1.** $\hat\mu$ and a full-rank $\hat A$ are estimated by least squares from control and
+single-perturbation cells. Let $B \in \mathbb{R}^{G\times R}$ hold the leading $R$ left singular
+vectors of $\hat A$ (orthonormal). Rank truncation is the only regularisation.
+
+**Stage 2.** Let $\bar y_c$ be the mean of condition $c$ (control, single or pair), $n_c$ its
+weight and $z_c = B^\top(\bar y_c - \hat\mu)$. With $U = BM$ the model reads, in these
+coordinates,
+
+$$z_c \approx m + \sum_{i \in c} C_{\cdot i} + M\,(\lambda \odot w_i \odot w_j)\,[c = \{i,j\}],$$
+
+where $C \in \mathbb{R}^{R\times P}$ are the main effects in the basis. Every $C$ gives main
+effects $BC$ of rank $\le R$, so this is the joint model restricted to
+$\mathrm{span}(U) = \mathrm{span}(B)$. $m$ and $C$ enter linearly and are not penalised; they are
+eliminated exactly. With $D = [\mathbf{1}, X]$ (one row per condition), $N = \mathrm{diag}(n_c)$
+and $H = I - D (D^\top N D)^{+} D^\top N$, stage 2 minimises
+
+$$\frac{1}{2 n}\,\bigl\lVert N^{1/2} H\,(Z - \Phi M^\top) \bigr\rVert_F^2
++ \frac{\lambda_U}{2}\lVert M\rVert_F^2 + \frac{\lambda_2}{2}\lVert W\rVert_F^2,
+\qquad \Phi_c = w_i \odot w_j \text{ for pairs, } 0 \text{ otherwise},$$
+
+from `n_init_stage2` starting points ($n$ = total weight of all training rows). Afterwards
+$\mu = \hat\mu + Bm$, $U = BM$ and $V^\top = M^{+} C$. With `refit_main_effects=False`, $m = 0$
+and $C = B^\top \hat A$ are held fixed and only the pair residuals
+$z_{ij} - C_{\cdot i} - C_{\cdot j}$ are fitted; the errors of the stage-1 main effects then
+propagate into the interaction estimate.
+
+*Why the basis is free* (`gene_basis="subspace"`). The SVD determines $U$ only up to an
+invertible $R\times R$ matrix, $A = (U Q)(V Q^{-\top})^\top$, but
+$\sum_r \lambda_r u_r w_{ir} w_{jr}$ is not invariant to such a change. Even if $B$ spans the
+true gene space exactly, the model with $U = B$ fixed (`gene_basis="fixed"`: only $W$ and
+$\lambda$ are estimated) generally cannot represent the true interaction. $M$ multiplies the
+shared $U$, i.e. both the main effects and the interactions, so it is a reparametrisation of
+the shared model and not an order-specific mixing matrix.
+
+*Projection.* For orthonormal $B$ and any $q$,
+$\lVert d - Bq\rVert^2 = \lVert B^\top d - q\rVert^2 + \lVert (I - BB^\top) d\rVert^2$; the last
+term does not depend on the parameters and $\lVert BM\rVert_F = \lVert M\rVert_F$. The projected
+problem therefore has the same minimisers as the problem in gene space, with or without the
+penalties. For a non-orthonormal $U_0$ this fails with $U_0^{+} d$ as the target (the metric
+$U_0^\top U_0$ appears); the code uses the thin QR decomposition $U_0 = B R_u$ and puts $R_u$ in
+the place of $M$.
+
+*Differences from the joint objective.* The stage-2 penalty omits $\lVert V\rVert_F^2$, the gene
+space is not updated, and rows with more than two perturbations are ignored. The scale of each
+component, which the interaction and the main effects leave free
+($m_r \to a\,m_r$, $w_r \to w_r/\sqrt{a}$, $v_r \to v_r/a$), is set after stage 2 to minimise the
+joint penalty.
+
+**Stage 3** (`estimation="two_stage_refine"`). All factors are refined with the joint objective
+by L-BFGS, starting from the stage-2 solution.
+
 ## Identifiability
 
 * Factors are defined up to permutation of components and per-component rescaling

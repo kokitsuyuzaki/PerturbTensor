@@ -169,6 +169,8 @@ See [`examples/quickstart.py`](examples/quickstart.py),
 | `optimizer` | `"auto"` | `"lbfgs"` (full batch), `"adam"` (supports `batch_size`), `"auto"` picks by `batch_size` |
 | `init` | `"svd"` | SVD of the single-perturbation coefficient matrix, or `"random"` |
 | `n_init` | `5` | restarts from different initial values; the run with the lowest objective is kept |
+| `estimation` | `"joint"` | `"joint"`, `"two_stage"` or `"two_stage_refine"` (pairwise models only; see below) |
+| `gene_basis`, `refit_main_effects`, `n_init_stage2` | `"subspace"`, `True`, `100` | options of the two-stage estimation |
 | `tol`, `patience`, `max_epochs` | `1e-6`, `10`, `1000` | convergence control |
 | `device`, `dtype`, `random_state` | `"cpu"`, `"float32"`, `None` | compute device, precision, seed |
 
@@ -183,6 +185,23 @@ Interaction factors are never initialised at zero (zero is a stationary point fo
 each pairwise component and a spectral estimate of $`W^{(2)}`$ are derived from the pair
 residuals. Restarts (`n_init`) rotate the SVD basis by a random orthogonal matrix and redraw
 the random parts.
+
+### Two-stage estimation
+
+`estimation="two_stage"` is an alternative way to fit the same pairwise model
+(`max_order=2`, shared gene factors, Gaussian loss):
+
+1. the gene space is the span of the leading $`R`$ left singular vectors of the main-effect
+   matrix estimated by least squares from control and single-perturbation cells;
+2. all condition means are projected on that space, and the interaction factors, the basis
+   within the space ($`U = BQ`$) and the main effects are fitted there. The problem has only
+   $`R`$ numbers per condition, so it is solved from many starting points (`n_init_stage2`).
+
+`estimation="two_stage_refine"` then refines all factors with the joint objective.
+`gene_basis="fixed"` keeps the SVD basis itself instead of its span; because the SVD basis is
+only defined up to a rotation and interaction components are not rotation invariant, this
+variant generally cannot represent the truth and is provided for comparison only. See
+[docs/model.md](docs/model.md#two-stage-estimation) for the derivation.
 
 ## Limitations
 
