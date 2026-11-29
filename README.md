@@ -220,8 +220,12 @@ variant generally cannot represent the truth and is provided for comparison only
   `init="svd"` is markedly more reliable than `init="random"`. Check `restart_objectives_`.
   When only a minority of the pairs is observed (about 20–40% in simulations with 20
   perturbations), five restarts still end in local minima whose objective is worse than that
-  of a fit started at the true factors, and held-out pairs are then predicted poorly; see the
-  [PoC report](https://github.com/kokitsuyuzaki/PerturbTensor-experiments/blob/main/docs/PoC_report.md).
+  of a fit started at the true factors, and held-out pairs are then predicted poorly.
+  `estimation="two_stage_refine"` removes most of these local minima and reduced the
+  interaction error on held-out pairs 3- to 10-fold at low noise in that regime. With one or two observed
+  pairs per perturbation, however, unobserved pairs are not determined even when the true gene
+  factors are known, and no estimation method helps; see the
+  [PoC summary](https://github.com/kokitsuyuzaki/PerturbTensor-experiments/blob/main/docs/PoC_summary.md).
 * **One component, one rank-one pattern.** Within one component the pairwise interaction
   pattern on a gene program is $`\lambda_r w_r w_r^\top`$: rank one, of either sign. A general
   symmetric interaction matrix on one program needs several components. The data-driven sign
