@@ -64,6 +64,13 @@ Stage 3 (optional, done by the caller)
     Joint L-BFGS refinement of all factors from the stage-2 solution.
 
 Rows with more than two perturbations are ignored in stages 1-2.
+
+Feature basis.  With a fixed ``H`` (``P x d``, orthonormal columns) the
+perturbation factors are ``W = H Bc`` and stage 2 optimises the coefficients
+``Bc`` (``d x R``) instead of ``W``.  The objective is the same function of
+``W``; its gradient follows from the chain rule, ``dF/dBc = H^T dF/dW``, and
+``||W||_F = ||Bc||_F``.  Starting points are the usual ones projected on the
+basis, ``Bc = H^T W``.
 """
 
 from __future__ import annotations
@@ -154,6 +161,33 @@ def latent_objective(theta, Z, i, j, wt, denom, n_pert, rank, l2_gene, l2_pert, 
     return value, np.concatenate([gW.ravel(), tail.ravel()])
 
 
+def latent_objective_basis(theta, basis, *args):
+    """:func:`latent_objective` as a function of ``[Bc.ravel(), tail]`` with ``W = basis @ Bc``.
+
+    ``args`` are the arguments of :func:`latent_objective` after ``theta``.
+    """
+    d = basis.shape[1]
+    rank = args[6]
+    pos = d * rank
+    W = basis @ theta[:pos].reshape(d, rank)
+    value, grad = latent_objective(np.concatenate([W.ravel(), theta[pos:]]), *args)
+    n_w = W.size
+    gB = basis.T @ grad[:n_w].reshape(W.shape)
+    return value, np.concatenate([gB.ravel(), grad[n_w:]])
+
+
+def _project_start(theta, basis, n_pert, rank, rng):
+    """Starting point in coefficients: ``Bc = H^T W`` (never exactly zero)."""
+    pos = n_pert * rank
+    W = theta[:pos].reshape(n_pert, rank)
+    Bc = basis.T @ W
+    size = float(np.sqrt((W * W).mean()))
+    weak = np.linalg.norm(Bc, axis=0) <= 1e-8 * max(size, 1e-300) * np.sqrt(n_pert)
+    if weak.any():  # the start is orthogonal to the basis: zero is a stationary point
+        Bc[:, weak] = max(size, 1e-3) * rng.standard_normal((basis.shape[1], int(weak.sum())))
+    return np.concatenate([Bc.ravel(), theta[pos:]])
+
+
 def _spectral(coef, i, j, n_pert):
     """Per-component sign and rank-one symmetric start: coef[:, r] ~ s_r w_i w_j."""
     rank = coef.shape[1]
@@ -211,11 +245,14 @@ def _start(restart, Zp, i, j, n_pert, rank, M_fixed, rng):
 
 
 def fit_latent(Z, i, j, wt, denom, n_pert, rank, l2_gene, l2_pert, M_fixed=None, H=None,
-               Z_start=None, n_init=100, rng=None, max_iter=2000, start=None):
+               Z_start=None, n_init=100, rng=None, max_iter=2000, start=None, pert_basis=None):
     """Solve stage 2 from ``n_init`` starting points (or from ``start`` only).
 
     ``Z_start`` (pair residuals, ``n_pairs x K``) is used to build the starting
     points; it defaults to ``Z`` (only valid without ``H``).
+
+    ``pert_basis`` (``P x d``, orthonormal columns) restricts ``W`` to
+    ``pert_basis @ Bc``; ``start`` is then still given in terms of ``W``.
 
     Returns a dict with ``W`` (P x R), ``M`` (K x R), ``weight`` (R,),
     ``objective`` (best) and ``objectives`` (one per start).
@@ -233,27 +270,41 @@ def fit_latent(Z, i, j, wt, denom, n_pert, rank, l2_gene, l2_pert, M_fixed=None,
         _start(r, Zs, i, j, n_pert, rank, M_fixed, rng) for r in range(int(n_init))
     )
     best, objectives = None, []
+    fun = latent_objective
+    if pert_basis is not None:
+        pert_basis = np.asarray(pert_basis, dtype=np.float64)
+        fun, args = latent_objective_basis, (pert_basis, *args)
     for theta0 in starts:
-        res = minimize(latent_objective, theta0, args=args, jac=True, method="L-BFGS-B",
+        if pert_basis is not None:
+            theta0 = _project_start(np.asarray(theta0, dtype=np.float64), pert_basis, n_pert,
+                                    rank, rng)
+        res = minimize(fun, theta0, args=args, jac=True, method="L-BFGS-B",
                        options=dict(maxiter=max_iter, maxfun=4 * max_iter, ftol=1e-12,
                                     gtol=1e-8))
         value = float(res.fun) if np.isfinite(res.fun) else float("inf")
         objectives.append(value)
         if best is None or value < best[0]:
             best = (value, res.x)
-    W, M, lam = _unpack(best[1].copy(), n_pert, rank, k, free_gene)
+    x = best[1].copy()
+    if pert_basis is not None:
+        pos = pert_basis.shape[1] * rank
+        x = np.concatenate([(pert_basis @ x[:pos].reshape(-1, rank)).ravel(), x[pos:]])
+    W, M, lam = _unpack(x, n_pert, rank, k, free_gene)
     return dict(W=W, M=M_fixed if M is None else M, weight=np.ones(rank) if lam is None else lam,
                 objective=best[0], objectives=objectives)
 
 
 def two_stage_estimate(X, Y, sample_weight, rank, l2_gene, l2_pert, basis="subspace",
                        refit_main=True, fit_intercept=True, n_init=100, seed=None, gene=None,
-                       start=None):
+                       start=None, pert_basis=None):
     """Stages 1 and 2.  Returns the factors of the shared pairwise model.
 
     ``gene`` (G x R) replaces the stage-1 gene matrix and ``start`` (a dict with
     ``U``, ``W``, ``weight``) replaces the starting points; both exist for
     oracle experiments and are not used by :class:`PerturbTensor`.
+    ``pert_basis`` (``P x d``, orthonormal columns) restricts the interaction
+    factors to ``W = pert_basis @ Bc``; the returned ``W`` satisfies it exactly
+    (the final rescaling acts on whole columns of ``W``).
 
     Returns a dict with ``intercept``, ``U``, ``V``, ``W``, ``weight`` (signs
     +-1; magnitudes are absorbed into ``W``) and diagnostics (``basis``,
@@ -307,7 +358,7 @@ def two_stage_estimate(X, Y, sample_weight, rank, l2_gene, l2_pert, basis="subsp
         Hfull = np.eye(len(combos)) - D @ pinv
         fit = fit_latent(Hfull @ Z, i, j, wt, denom, n_pert, rank, l2_gene, l2_pert,
                          M_fixed=M_fixed, H=Hfull[:, is_pair], Z_start=Zp, n_init=n_init,
-                         rng=rng, start=theta0)
+                         rng=rng, start=theta0, pert_basis=pert_basis)
         phi = np.zeros((len(combos), rank))
         phi[is_pair] = fit["weight"] * fit["W"][i] * fit["W"][j]
         coef = pinv @ (Z - phi @ fit["M"].T)  # (1 + P, K)
@@ -315,7 +366,8 @@ def two_stage_estimate(X, Y, sample_weight, rank, l2_gene, l2_pert, basis="subsp
         C = coef[1:].T
     else:
         fit = fit_latent(Zp, i, j, wt[is_pair], denom, n_pert, rank, l2_gene, l2_pert,
-                         M_fixed=M_fixed, n_init=n_init, rng=rng, start=theta0)
+                         M_fixed=M_fixed, n_init=n_init, rng=rng, start=theta0,
+                         pert_basis=pert_basis)
         C = C1
     lam = fit["weight"]
     W = fit["W"] * np.sqrt(np.abs(lam))

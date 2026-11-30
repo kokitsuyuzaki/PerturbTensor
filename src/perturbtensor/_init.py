@@ -134,7 +134,7 @@ def initialize_factors(
         for u in module.gene.values():
             assign(u, randn(u.shape, init_scale))
         for k in orders:
-            v = module.pert_factor(k)
+            v = module.pert_parameter(k)  # coefficients B_k when the order has a basis
             assign(v, randn(v.shape, init_scale))
         return  # weights stay at one: the random gene factors already have random signs
 
@@ -201,7 +201,9 @@ def initialize_factors(
             pert[2] = pert[2] + torch.from_numpy(w2)
 
     for k in orders:
-        assign(module.pert_factor(k), pert[k])
+        # With a feature basis the start is projected on it, B = H^T W.  The
+        # projection of the Gaussian part is again Gaussian, so B is never zero.
+        module.set_pert_factor(k, pert[k])
         if k == 1 or not module.shared_gene_factors:
             assign(module.gene_factor(k), gene[k])
         if k in weight:

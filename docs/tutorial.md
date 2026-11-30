@@ -163,7 +163,48 @@ model.interaction_effect(("KLF1", "GATA1"))
 genes first. A runnable version is in
 [`examples/anndata_example.py`](https://github.com/kokitsuyuzaki/PerturbTensor/blob/main/examples/anndata_example.py).
 
-## 9. GPU
+## 9. External perturbation features
+
+If only some pairs were measured, a perturbation that occurs in none of them has no pairwise
+factors and its pairs are predicted additively. External features (one row per perturbation)
+can supply them: the pairwise factors are restricted to $W^{(2)} = HB$ with $H$ the leading
+left singular vectors of the feature matrix.
+
+```python
+import numpy as np
+from perturbtensor import PerturbTensor, combos_to_design
+from perturbtensor.features import feature_basis
+from perturbtensor.simulate import all_combos, evaluate_factors, simulate_factors
+
+P, G, R, d = 12, 50, 2, 3
+rng = np.random.default_rng(0)
+F = rng.standard_normal((P, d)) @ rng.standard_normal((d, 30))   # features of rank 3
+H = feature_basis(F, P).basis                                    # (P, d), orthonormal
+
+truth = simulate_factors(G, P, R, max_order=2, seed=1, signed_weights=True)
+truth["perturbation"][2] = H @ rng.standard_normal((d, R))       # W_2 in the span of H
+
+pairs = all_combos(P, 2)
+train = [c for c in pairs if 11 not in c][::2]     # perturbation 11 is never in a pair
+combos = [()] + [(i,) for i in range(P)] + train
+X = combos_to_design(combos, P)
+Y = evaluate_factors(combos, truth) + 0.05 * rng.standard_normal((len(combos), G))
+
+model = PerturbTensor(rank=R, feature_rank=d, estimation="two_stage_refine",
+                      dtype="float64", random_state=0)
+model.fit(X, Y, perturbation_features=F)
+model.interaction_effect((0, 11))    # non-zero although 11 was never observed in a pair
+
+info = model.get_feature_factors()   # "basis" H, "singular_values", "coefficients" B,
+                                     # "perturbation" W = H B, "zero_rows", "missing"
+```
+
+The complete script, including the comparison with the unrestricted model and with shuffled
+features, is [`examples/perturbation_features.py`](https://github.com/kokitsuyuzaki/PerturbTensor/blob/main/examples/perturbation_features.py).
+Here the truth was generated inside the span of $H$. With real features that is an assumption:
+always compare with a row-shuffled feature matrix and a random basis of the same rank.
+
+## 10. GPU
 
 ```python
 model = PerturbTensor(rank=20, device="cuda")     # or device="auto"

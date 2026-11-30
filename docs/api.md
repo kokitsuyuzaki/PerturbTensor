@@ -15,6 +15,12 @@ Generated from the docstrings. Build the site with `mkdocs serve` (needs
     options:
       members: [as_csr_design, padded_indices, combos_to_design, design_to_combos, pseudobulk]
 
+## Perturbation features
+
+::: perturbtensor.features
+    options:
+      members: [feature_basis, FeatureBasis]
+
 ## AnnData helpers
 
 ::: perturbtensor.anndata_utils

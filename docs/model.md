@@ -166,6 +166,54 @@ joint penalty.
 **Stage 3** (`estimation="two_stage_refine"`). All factors are refined with the joint objective
 by L-BFGS, starting from the stage-2 solution.
 
+## External perturbation features
+
+`fit(..., perturbation_features=F)` restricts the pairwise perturbation factors to the column
+space of a fixed matrix. Let $F \in \mathbb{R}^{P\times Q}$ hold one row of external features
+per perturbation, $F = \sum_k s_k a_k b_k^\top$ its singular value decomposition and
+$H = [a_1, \dots, a_d] \in \mathbb{R}^{P\times d}$ (`feature_rank` $= d$). Then
+
+$$W^{(2)} = H B, \qquad
+T^{(2)}_{g i j} = \sum_{r} \lambda^{(2)}_r\, U_{gr}\,(HB)_{ir}\,(HB)_{jr},$$
+
+with $B \in \mathbb{R}^{d\times R}$ learned and $H$ fixed. Nothing else changes: $A = UV^\top$,
+$U$ is shared, $\lambda^{(2)}$ is signed and $T^{(2)}$ is symmetric in $(i, j)$. The number of
+free parameters of the pairwise perturbation factors drops from $PR$ to $dR$.
+
+*Penalty.* $H^\top H = I_d$, hence $\lVert HB\rVert_F = \lVert B\rVert_F$. The objective is that
+of the unrestricted model with $\frac{\lambda_2}{2}\lVert B\rVert_F^2$ in the place of
+$\frac{\lambda_2}{2}\lVert W^{(2)}\rVert_F^2$ (`feature_l2` overrides $\lambda_2$), so equal
+penalty values mean equal penalties.
+
+*Joint optimisation.* $B$ is the parameter; $W^{(2)} = HB$ is formed in the forward pass and the
+gradient $\partial F/\partial B = H^\top\,\partial F/\partial W^{(2)}$ comes from automatic
+differentiation. The initial $W^{(2)}$ (spectral estimate plus Gaussian noise, see
+*Initialisation*) is projected, $B_0 = H^\top W^{(2)}_0$. The projection of the Gaussian part is
+Gaussian with the same variance, so $B_0 \ne 0$.
+
+*Two-stage estimation.* Stage 1 is unchanged. Stage 2 minimises the same function with
+$W = HB$ over $(B, M)$ (or $(B, \lambda)$ for `gene_basis="fixed"`); the gradient is
+$H^\top$ times the gradient with respect to $W$, the main effects are eliminated by the same
+variable projection, and every starting point is projected on $H$ (a start that is orthogonal
+to $H$ is replaced by a random one). The rescaling after stage 2 multiplies whole columns of
+$W$ and therefore keeps $W = HB$. Stage 3 is the joint optimisation above.
+
+*Perturbations without features.* If row $i$ of $F$ is zero, then $a_{k,i} = 0$ for every
+$k$ with $s_k > 0$ (because $s_k a_k = F b_k$), so row $i$ of $H$ is zero, $W^{(2)}_{i\cdot} = 0$
+and every pair containing $i$ is predicted additively. Singular vectors with $s_k = 0$ are an
+arbitrary basis of the left null space, which contains the indicator vectors of exactly these
+perturbations; using them would give those perturbations interaction factors that no feature
+supports. `feature_rank` above the numerical rank of $F$ (singular values above
+$s_1 \max(P, Q)\,\epsilon$) is therefore rejected, and the rows of $H$ for zero-feature
+perturbations are set to exact zeros.
+
+*What the restriction does and does not give.* A perturbation that occurs in no observed pair
+now has $W^{(2)}_{i\cdot} = H_{i\cdot} B \neq 0$, with $B$ estimated from the pairs of the other
+perturbations, so its interactions are predicted. Whether they are predicted well depends on
+whether the true factors are close to $\mathrm{span}(H)$; this is an assumption about the
+features, and the fit on observed pairs is the only check the data offer. With $H = I$ (or
+any square orthogonal $H$) the model is the unrestricted one.
+
 ## Identifiability
 
 * Factors are defined up to permutation of components and per-component rescaling
@@ -175,7 +223,13 @@ by L-BFGS, starting from the stage-2 solution.
 * Interactions of order $k$ are only informed by cells with at least $k$ perturbations.
 * An unobserved combination can be predicted only if each of its perturbations occurs in
   observed combinations of the same order. Otherwise the L2 penalty drives the corresponding
-  rows of $W^{(k)}$ to zero and the prediction falls back to the lower-order terms.
+  rows of $W^{(k)}$ to zero and the prediction falls back to the lower-order terms. With
+  perturbation features this holds for $B$ instead of $W^{(2)}$: a perturbation needs a
+  non-zero feature row, not an observed pair.
+* Restricting $W^{(2)} = HB$ reduces the number of parameters but does not by itself make the
+  unobserved pairwise coefficients unique: that depends on $d$, $R$ and on which pairs were
+  observed. A full-rank Jacobian of the observed coefficients with respect to $(B, \ldots)$ is
+  a local statement only.
 * With many components relative to the number of observed combinations, the observed data no
   longer determine the unobserved coefficients uniquely; the penalty then selects a
   minimum-norm solution, which need not be the true one.

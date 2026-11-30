@@ -17,7 +17,7 @@ Y_pred = model.predict(X_test)
 
 * [Tutorial](tutorial.md) — a complete worked example on synthetic data, including AnnData.
 * [Model and algorithms](model.md) — formulas, the kernels that avoid coefficient tensors,
-  initialisation, identifiability.
+  initialisation, two-stage estimation, external perturbation features, identifiability.
 * [API reference](api.md) — every public class and function.
 
 Installation, the list of options and the limitations are summarised in the

@@ -171,6 +171,7 @@ See [`examples/quickstart.py`](examples/quickstart.py),
 | `n_init` | `5` | restarts from different initial values; the run with the lowest objective is kept |
 | `estimation` | `"joint"` | `"joint"`, `"two_stage"` or `"two_stage_refine"` (pairwise models only; see below) |
 | `gene_basis`, `refit_main_effects`, `n_init_stage2` | `"subspace"`, `True`, `100` | options of the two-stage estimation |
+| `feature_rank`, `feature_l2`, `missing_features` | `None`, `None`, `"error"` | used with `fit(..., perturbation_features=F)`: number $`d`$ of singular vectors of $`F`$, L2 penalty on the coefficients $`B`$ (default: the order-2 penalty), and what to do with perturbations that have no feature row (see below) |
 | `tol`, `patience`, `max_epochs` | `1e-6`, `10`, `1000` | convergence control |
 | `device`, `dtype`, `random_state` | `"cpu"`, `"float32"`, `None` | compute device, precision, seed |
 
@@ -203,6 +204,63 @@ only defined up to a rotation and interaction components are not rotation invari
 variant generally cannot represent the truth and is provided for comparison only. See
 [docs/model.md](docs/model.md#two-stage-estimation) for the derivation.
 
+### External perturbation features
+
+In the model above, the pairwise factors $`W^{(2)}_{i\cdot}`$ of a perturbation are learned only
+from the observed pairs that contain it. When few pairs were measured, many perturbations occur
+in none, and no interaction can be estimated for them. If external features of the
+perturbations are available (regulatory weights, embeddings, annotations: any numeric matrix
+$`F \in \mathbb{R}^{P\times Q}`$ with one row per perturbation), the pairwise factors can be
+restricted to
+
+```math
+W^{(2)} = H B, \qquad
+T^{(2)}_{g i j} = \sum_{r=1}^{R} \lambda^{(2)}_r\, U_{gr}\,(HB)_{ir}\,(HB)_{jr},
+```
+
+where $`H \in \mathbb{R}^{P\times d}`$ holds the leading $`d`$ left singular vectors of $`F`$ and is
+fixed, and only $`B \in \mathbb{R}^{d\times R}`$ is learned ($`dR`$ numbers instead of $`PR`$).
+The main effects $`A = UV^\top`$, the shared gene factors, the signed weights and the symmetry
+in $`(i, j)`$ are unchanged; $`U`$ and $`V`$ do not use the features.
+
+```python
+model = PerturbTensor(rank=10, feature_rank=5, estimation="two_stage_refine")
+model.fit(X, Y, perturbation_names=perts,
+          perturbation_features=F, feature_names=feature_genes)   # rows matched by name
+
+model.interaction_effect(("KLF1", "GATA1"))   # also for genes never observed in a pair
+info = model.get_feature_factors()            # H, singular values, B and W = H B
+```
+
+* `perturbation_features` is an array, a sparse matrix or a `pandas.DataFrame`. With
+  `feature_names` (or a `DataFrame` index) the rows are matched to `perturbation_names` by
+  name and rows of other genes are ignored; without names the rows must follow the columns of
+  `X`. Duplicated names, missing rows, non-finite values and shape mismatches raise an error.
+* $`F`$ is used as given, without centring or scaling. Scale the columns yourself if they are
+  not comparable.
+* `feature_rank=None` keeps every direction with a non-zero singular value. A value above the
+  numerical rank of $`F`$ is an error.
+* **Perturbations without features get no interaction.** A perturbation whose feature row is
+  all zero (or that has no row and `missing_features="zero"`) has a zero row in $`H`$, so all
+  its pairwise interactions are exactly zero and its pairs are predicted additively. Singular
+  vectors of zero singular values are never used: they are arbitrary and would be non-zero
+  exactly on these perturbations.
+* $`H`$ has orthonormal columns, so $`\lVert B\rVert_F = \lVert W^{(2)}\rVert_F`$: `feature_l2`
+  (default: the order-2 penalty) penalises $`B`$ exactly as the unrestricted model penalises
+  $`W^{(2)}`$.
+* All three `estimation` modes keep $`W^{(2)} = HB`$ throughout; starting values are the usual
+  ones projected on $`H`$ and are never zero.
+* Without `perturbation_features` the model and its results are exactly those of earlier
+  versions.
+
+The restriction makes it *possible* to predict the interaction of a pair whose perturbations
+were never observed in a pair. It does not make the prediction *correct*: that requires the
+true interaction factors to lie close to the span of $`H`$, which the data can only check on
+observed pairs. A restriction to an uninformative $`H`$ also removes interactions the
+unrestricted model could have fitted. Compare against a row-shuffled $`F`$ and a random
+orthonormal $`H`$ of the same rank before attributing a gain to the features, and note that
+fewer parameters do not by themselves make unobserved pairs identifiable.
+
 ## Limitations
 
 * **Single perturbations cannot identify interactions.** Order-$`k`$ terms are informed only by
@@ -210,7 +268,10 @@ variant generally cannot represent the truth and is provided for comparison only
   $`W^{(k)}`$ to zero (a warning is raised) and predictions are additive.
 * **A perturbation needs to occur in some observed combination.** $`W^{(k)}_{i\cdot}`$ is learned
   from order-$`k`$ combinations containing $`i`$. For a perturbation seen only alone, interactions
-  shrink to zero and unseen combinations are predicted additively.
+  shrink to zero and unseen combinations are predicted additively. External features of the
+  perturbations can lift this restriction for pairwise interactions (see
+  [External perturbation features](#external-perturbation-features)), at the price of assuming
+  that the interaction factors lie in the span of the features.
 * **Non-convex objective.** Single fits can end in local minima, most often when `rank` equals
   the true rank exactly; this is why `n_init` defaults to 5. In simulations with pairwise
   interactions at exact rank, about 7% of single starts and none of 480 five-start fits ended
@@ -233,6 +294,9 @@ variant generally cannot represent the truth and is provided for comparison only
 * **Factors are not unique.** Components can be permuted, rescaled and sign-flipped. Compare
   models through predictions or reconstructed coefficients (`main_effects`,
   `interaction_effect`), not raw factors.
+* **Features restrict pairwise interactions only.** `perturbation_features` acts on
+  $`W^{(2)}`$; orders $`\ge 3`$, $`U`$ and $`V`$ are not affected. $`H`$ is a linear, fixed basis
+  (truncated SVD); it is not learned or adapted to the expression data.
 * **Gaussian loss only.** Use normalised, log-transformed expression. The loss is pluggable
   (`perturbtensor.losses`) so that count likelihoods such as the negative binomial can be added.
 * **Binary design.** No dosage, guide-level efficiency, or repeated perturbations; no cell-level

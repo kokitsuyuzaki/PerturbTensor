@@ -17,13 +17,14 @@ from ._two_stage import two_stage_estimate
 from ._version import __version__
 from .design import _normalize_combo, as_csr_design, combos_to_design, padded_indices
 from .factors import FactorModule
+from .features import feature_basis
 from .kernels import ESP_METHODS
 from .losses import Loss, get_loss
 from .reference import coefficient_tensor as _dense_coefficient_tensor
 
 __all__ = ["PerturbTensor", "NotFittedError"]
 
-_FORMAT_VERSION = 2
+_FORMAT_VERSION = 3
 _OPTIMIZERS = ("auto", "adam", "lbfgs")
 _ESTIMATIONS = ("joint", "two_stage", "two_stage_refine")
 _DTYPES = {"float32": torch.float32, "float64": torch.float64}
@@ -147,6 +148,22 @@ class PerturbTensor:
         stage-1 estimates then propagate into the interactions.
     n_init_stage2 : int
         Number of starting points of the (small) stage-2 problem.
+    feature_rank : int, optional
+        Only with ``perturbation_features`` in :meth:`fit`: number ``d`` of
+        leading left singular vectors of the feature matrix that span the
+        pairwise perturbation factors, ``W_2 = H B``.  ``None`` keeps every
+        direction with a non-zero singular value.  A value above the numerical
+        rank of the feature matrix is an error.
+    feature_l2 : float, optional
+        Only with ``perturbation_features``: L2 penalty on the coefficients
+        ``B`` (and on ``lambda_2``).  Defaults to the order-2 penalty
+        (``l2_orders[2]`` or ``l2``).  ``H`` has orthonormal columns, so
+        ``||B||_F = ||W_2||_F`` and the same value gives the same penalty as
+        in the model without features.
+    missing_features : {"error", "zero"}
+        Only with named feature rows: what to do with a perturbation that has
+        no feature row.  ``"zero"`` gives it all-zero features, hence no
+        pairwise interaction.
     esp_method : {"auto", "dp", "newton"}
         Algorithm for the elementary symmetric polynomials of order >= 2.
     lbfgs_max_iter : int
@@ -182,6 +199,17 @@ class PerturbTensor:
     n_genes_, n_perturbations_ : int
     perturbation_names_, gene_names_ : list of str or None
     intercept_ : ndarray of shape ``(G,)``
+    feature_basis_ : ndarray of shape ``(P, d)`` or None
+        The fixed basis ``H`` (orthonormal columns) when the model was fitted
+        with ``perturbation_features``, else ``None``.
+    feature_coefficients_ : ndarray of shape ``(d, R)`` or None
+        The learned coefficients ``B``; ``W_2 = feature_basis_ @ feature_coefficients_``.
+    feature_singular_values_ : ndarray
+        All singular values of the (row-aligned) feature matrix; the first
+        ``d`` belong to ``feature_basis_``.
+    feature_numerical_rank_ : int
+    feature_zero_rows_ : ndarray of bool, shape ``(P,)``
+        Perturbations with all-zero (or missing) features.
 
     Notes
     -----
@@ -218,6 +246,9 @@ class PerturbTensor:
         gene_basis: str = "subspace",
         refit_main_effects: bool = True,
         n_init_stage2: int = 100,
+        feature_rank: int | None = None,
+        feature_l2: float | None = None,
+        missing_features: str = "error",
         esp_method: str = "auto",
         lbfgs_max_iter: int = 20,
         device: str = "cpu",
@@ -247,6 +278,9 @@ class PerturbTensor:
         self.gene_basis = gene_basis
         self.refit_main_effects = refit_main_effects
         self.n_init_stage2 = n_init_stage2
+        self.feature_rank = feature_rank
+        self.feature_l2 = feature_l2
+        self.missing_features = missing_features
         self.esp_method = esp_method
         self.lbfgs_max_iter = lbfgs_max_iter
         self.device = device
@@ -278,6 +312,9 @@ class PerturbTensor:
         "gene_basis",
         "refit_main_effects",
         "n_init_stage2",
+        "feature_rank",
+        "feature_l2",
+        "missing_features",
         "esp_method",
         "lbfgs_max_iter",
         "device",
@@ -369,6 +406,8 @@ class PerturbTensor:
         sample_weight=None,
         perturbation_names: Sequence[str] | None = None,
         gene_names: Sequence[str] | None = None,
+        perturbation_features=None,
+        feature_names: Sequence[str] | None = None,
     ) -> PerturbTensor:
         """Fit the model.
 
@@ -386,6 +425,18 @@ class PerturbTensor:
         perturbation_names, gene_names : sequence of str, optional
             Labels stored on the model; perturbation names can then be used
             instead of integer indices in the effect accessors.
+        perturbation_features : array-like, sparse or DataFrame ``(n_rows, Q)``, optional
+            External features of the perturbations (any source: regulatory
+            weights, embeddings, annotations).  The pairwise perturbation
+            factors are then restricted to ``W_2 = H B`` with ``H`` the leading
+            ``feature_rank`` left singular vectors of this matrix (fixed) and
+            ``B`` learned.  The matrix is used as given (no centring or
+            scaling).  ``None`` (default) fits the unrestricted model.
+        feature_names : sequence of str, optional
+            Row labels of ``perturbation_features`` (default: the index of a
+            ``DataFrame``).  Rows are then matched to ``perturbation_names``
+            by name and rows of other genes are ignored; without labels the
+            rows must be in the order of the columns of ``X``.
         """
         ranks = self._resolve_ranks()
         l2_gene, l2_orders = self._resolve_l2()
@@ -439,6 +490,23 @@ class PerturbTensor:
                     "loss='gaussian' and full-batch L-BFGS"
                 )
 
+        features = None
+        if perturbation_features is None:
+            if feature_names is not None:
+                raise ValueError("feature_names was given without perturbation_features")
+        else:
+            if self.max_order < 2:
+                raise ValueError("perturbation_features needs max_order >= 2")
+            features = feature_basis(
+                perturbation_features, p, perturbation_names, feature_names,
+                rank=self.feature_rank, missing=self.missing_features,
+            )
+            if self.feature_l2 is not None:
+                if float(self.feature_l2) < 0:
+                    raise ValueError("L2 penalties must be non-negative")
+                l2_orders[2] = float(self.feature_l2)
+        pert_basis = None if features is None else {2: features.basis}
+
         max_cells_order = int(np.diff(csr.indptr).max()) if n else 0
         if max_cells_order < self.max_order:
             warnings.warn(
@@ -467,7 +535,7 @@ class PerturbTensor:
         restart_objectives = []
         if two_stage:
             best, restart_objectives = self._fit_two_stage(
-                data, ranks, loss, l2_gene, l2_orders, generator, dtype, device
+                data, ranks, loss, l2_gene, l2_orders, generator, dtype, device, pert_basis
             )
         for restart in range(0 if two_stage else int(self.n_init)):
             module = FactorModule(
@@ -479,6 +547,7 @@ class PerturbTensor:
                 fit_intercept=self.fit_intercept,
                 esp_method=self.esp_method,
                 dtype=dtype,
+                pert_basis=pert_basis,
             )
             initialize_factors(
                 module, csr, Y_np, weights, init=self.init, init_scale=self.init_scale,
@@ -520,9 +589,16 @@ class PerturbTensor:
         self.n_perturbations_ = p
         self.perturbation_names_ = perturbation_names
         self.gene_names_ = gene_names
+        self._features = None if features is None else {
+            "singular_values": features.singular_values,
+            "numerical_rank": features.numerical_rank,
+            "zero_rows": features.zero_rows,
+            "missing": features.missing,
+        }
         return self
 
-    def _fit_two_stage(self, data, ranks, loss, l2_gene, l2_orders, generator, dtype, device):
+    def _fit_two_stage(self, data, ranks, loss, l2_gene, l2_orders, generator, dtype, device,
+                       pert_basis=None):
         """Stages 1-2 (see :mod:`perturbtensor._two_stage`) and the optional joint refinement."""
         seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator))
         est = two_stage_estimate(
@@ -530,6 +606,7 @@ class PerturbTensor:
             basis=self.gene_basis, refit_main=bool(self.refit_main_effects),
             fit_intercept=self.fit_intercept,
             n_init=int(self.n_init_stage2), seed=seed,
+            pert_basis=None if pert_basis is None else pert_basis[2],
         )
         module = FactorModule(
             n_genes=data.Y.shape[1],
@@ -540,6 +617,7 @@ class PerturbTensor:
             fit_intercept=self.fit_intercept,
             esp_method=self.esp_method,
             dtype=dtype,
+            pert_basis=pert_basis,
         )
         U, V, signs = est["U"], est["V"], est["weight"]
         if module.order_weight(2) is None:
@@ -550,7 +628,8 @@ class PerturbTensor:
                 module.intercept.copy_(torch.as_tensor(est["intercept"], dtype=dtype))
             module.gene_factor(1).copy_(torch.as_tensor(U, dtype=dtype))
             module.pert_factor(1).copy_(torch.as_tensor(V, dtype=dtype))
-            module.pert_factor(2).copy_(torch.as_tensor(est["W"], dtype=dtype))
+            # est["W"] lies in the span of the basis, so nothing is lost here.
+            module.set_pert_factor(2, torch.as_tensor(est["W"], dtype=dtype))
             if module.order_weight(2) is not None:
                 module.order_weight(2).copy_(torch.as_tensor(signs, dtype=dtype))
         module.to(device)
@@ -758,6 +837,59 @@ class PerturbTensor:
     def intercept_(self) -> np.ndarray:
         return self._check_fitted().intercept.detach().cpu().numpy().copy()
 
+    # ---------------------------------------------------------------- features
+    @property
+    def feature_basis_(self) -> np.ndarray | None:
+        basis = self._check_fitted().pert_basis(2)
+        return None if basis is None else basis.detach().cpu().numpy().copy()
+
+    @property
+    def feature_coefficients_(self) -> np.ndarray | None:
+        module = self._check_fitted()
+        if module.pert_basis(2) is None:
+            return None
+        return module.pert_parameter(2).detach().cpu().numpy().copy()
+
+    def _feature_info(self, key):
+        self._check_fitted()
+        info = getattr(self, "_features", None)
+        return None if info is None else info[key]
+
+    @property
+    def feature_singular_values_(self) -> np.ndarray | None:
+        return self._feature_info("singular_values")
+
+    @property
+    def feature_numerical_rank_(self) -> int | None:
+        return self._feature_info("numerical_rank")
+
+    @property
+    def feature_zero_rows_(self) -> np.ndarray | None:
+        return self._feature_info("zero_rows")
+
+    def get_feature_factors(self) -> dict[str, Any] | None:
+        """Everything about the feature-restricted pairwise factors, or ``None``.
+
+        Returns a dict with ``"basis"`` (``H``, ``P x d``), ``"singular_values"``
+        (all of them; the first ``d`` belong to ``H``), ``"numerical_rank"``,
+        ``"coefficients"`` (``B``, ``d x R``), ``"perturbation"`` (the
+        reconstructed ``W_2 = H B``, ``P x R``), ``"zero_rows"`` and
+        ``"missing"`` (boolean masks over the perturbations).
+        """
+        module = self._check_fitted()
+        if module.pert_basis(2) is None:
+            return None
+        info = self._features
+        return {
+            "basis": self.feature_basis_,
+            "singular_values": np.array(info["singular_values"], copy=True),
+            "numerical_rank": int(info["numerical_rank"]),
+            "coefficients": self.feature_coefficients_,
+            "perturbation": module.pert_factor(2).detach().cpu().numpy().copy(),
+            "zero_rows": np.array(info["zero_rows"], copy=True),
+            "missing": np.array(info["missing"], copy=True),
+        }
+
     def _resolve_perturbation(self, item) -> int:
         module = self._check_fitted()
         if isinstance(item, str):
@@ -899,7 +1031,9 @@ class PerturbTensor:
             ``{order: (G, R)}`` gene factors.  With shared gene factors every
             order maps to the same matrix ``U``.
         ``"perturbation"``
-            ``{order: (P, R)}``; order 1 is ``V``, order ``k >= 2`` is ``W_k``.
+            ``{order: (P, R)}``; order 1 is ``V``, order ``k >= 2`` is ``W_k``
+            (with perturbation features ``W_2`` is the product ``H B``; see
+            :meth:`get_feature_factors` for ``H`` and ``B``).
         ``"weight"``
             ``{order: (R,)}`` signed component weights ``lambda_k`` (all ones
             for odd orders and when ``signed_weights=False``).
@@ -965,6 +1099,14 @@ class PerturbTensor:
                 "gene_names": self.gene_names_,
             },
         }
+        info = getattr(self, "_features", None)
+        if info is not None:
+            payload["features"] = {
+                "singular_values": torch.as_tensor(np.asarray(info["singular_values"])),
+                "numerical_rank": int(info["numerical_rank"]),
+                "zero_rows": torch.as_tensor(np.asarray(info["zero_rows"])),
+                "missing": torch.as_tensor(np.asarray(info["missing"])),
+            }
         torch.save(payload, path)
 
     @classmethod
@@ -976,7 +1118,7 @@ class PerturbTensor:
         """
         payload = torch.load(path, map_location="cpu", weights_only=True)
         version = payload.get("format_version")
-        if version not in (1, _FORMAT_VERSION):
+        if version not in (1, 2, _FORMAT_VERSION):
             raise ValueError(f"unsupported model file format {version!r}")
         params = dict(payload["params"])
         if version == 1:  # written before signed weights existed
@@ -996,6 +1138,9 @@ class PerturbTensor:
             fit_intercept=model.fit_intercept,
             esp_method=model.esp_method,
             dtype=dtype,
+            pert_basis={
+                int(k[len("basis_"):]): v for k, v in state.items() if k.startswith("basis_")
+            },
         )
         module.load_state_dict(state)
         module.to(model._resolve_device()).eval()
@@ -1012,6 +1157,13 @@ class PerturbTensor:
         model.n_perturbations_ = fitted["n_perturbations"]
         model.perturbation_names_ = fitted["perturbation_names"]
         model.gene_names_ = fitted["gene_names"]
+        info = payload.get("features")
+        model._features = None if info is None else {
+            "singular_values": info["singular_values"].numpy(),
+            "numerical_rank": int(info["numerical_rank"]),
+            "zero_rows": info["zero_rows"].numpy(),
+            "missing": info["missing"].numpy(),
+        }
         return model
 
 

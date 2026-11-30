@@ -43,6 +43,10 @@ class FactorModule(nn.Module):
         false, all weights are fixed at one.
     fit_intercept : learn ``mu``; otherwise it is fixed at zero.
     esp_method : algorithm for orders >= 2, see :func:`perturbtensor.kernels.esp`.
+    pert_basis : optional mapping ``order -> H_k`` (``P x d_k``, orthonormal columns,
+        fixed).  The perturbation factors of that order are then ``W_k = H_k B_k``
+        and the learned parameter is the coefficient matrix ``B_k`` (``d_k x R_k``).
+        Only interaction orders (>= 2) can have a basis.
     """
 
     def __init__(
@@ -55,6 +59,7 @@ class FactorModule(nn.Module):
         signed_weights: bool = True,
         esp_method: str = "auto",
         dtype: torch.dtype = torch.float32,
+        pert_basis: Mapping[int, torch.Tensor] | None = None,
     ) -> None:
         super().__init__()
         orders = sorted(int(k) for k in ranks)
@@ -88,10 +93,27 @@ class FactorModule(nn.Module):
                 for i, key in enumerate(gene_keys)
             }
         )
+        self.basis_orders: tuple[int, ...] = ()
+        for k, basis in sorted((pert_basis or {}).items()):
+            k = int(k)
+            if k not in orders or k < 2:
+                raise ValueError("pert_basis is only supported for interaction orders 2..max_order")
+            basis = torch.as_tensor(basis).to(dtype=dtype)
+            if basis.ndim != 2 or basis.shape[0] != self.n_perturbations or basis.shape[1] < 1:
+                raise ValueError(
+                    f"pert_basis[{k}] must have shape (n_perturbations, d) with d >= 1"
+                )
+            self.register_buffer(f"basis_{k}", basis.clone())
+            self.basis_orders += (k,)
         self.pert = nn.ParameterDict(
             {
                 str(k): nn.Parameter(
-                    torch.zeros(self.n_perturbations, self.ranks[k], dtype=dtype)
+                    torch.zeros(
+                        self.pert_basis(k).shape[1] if k in self.basis_orders
+                        else self.n_perturbations,
+                        self.ranks[k],
+                        dtype=dtype,
+                    )
                 )
                 for k in orders
             }
@@ -114,9 +136,35 @@ class FactorModule(nn.Module):
         """Gene factor matrix ``U_k`` (``G x R_k``) used by ``order``."""
         return self.gene["shared" if self.shared_gene_factors else str(order)]
 
-    def pert_factor(self, order: int) -> torch.Tensor:
-        """Perturbation factor matrix of ``order`` (``V`` for 1, ``W_k`` above)."""
+    def pert_basis(self, order: int) -> torch.Tensor | None:
+        """Fixed basis ``H_k`` (``P x d_k``) of ``order``, or ``None``."""
+        return getattr(self, f"basis_{order}") if order in self.basis_orders else None
+
+    def pert_parameter(self, order: int) -> torch.Tensor:
+        """The learned matrix of ``order``: ``W_k`` itself, or ``B_k`` when it has a basis."""
         return self.pert[str(order)]
+
+    def pert_factor(self, order: int) -> torch.Tensor:
+        """Perturbation factor matrix of ``order`` (``V`` for 1, ``W_k`` above).
+
+        With a basis this is the product ``H_k B_k`` (not a parameter); use
+        :meth:`set_pert_factor` to assign it.
+        """
+        basis = self.pert_basis(order)
+        param = self.pert[str(order)]
+        return param if basis is None else basis @ param
+
+    @torch.no_grad()
+    def set_pert_factor(self, order: int, value: torch.Tensor) -> None:
+        """Assign the perturbation factors of ``order``.
+
+        With a basis, ``value`` (``P x R_k``) is projected on its column space,
+        ``B_k = H_k^T value`` (``H_k`` has orthonormal columns).
+        """
+        param = self.pert[str(order)]
+        value = torch.as_tensor(value).to(dtype=param.dtype, device=param.device)
+        basis = self.pert_basis(order)
+        param.copy_(value if basis is None else basis.T @ value)
 
     def order_weight(self, order: int) -> torch.Tensor | None:
         """Signed component weights ``lambda_k`` (``R_k``), or ``None`` if fixed at one."""
@@ -172,7 +220,9 @@ class FactorModule(nn.Module):
         for k in self.orders:
             lam = l2_orders.get(k, 0.0)
             if lam:
-                w = self.pert_factor(k)
+                # With an orthonormal basis ||H B||_F = ||B||_F: penalising the
+                # coefficients is the same penalty as on W_k.
+                w = self.pert_parameter(k)
                 total = total + 0.5 * lam * (w * w).sum()
                 weight = self.order_weight(k)
                 if weight is not None:
